@@ -1,7 +1,7 @@
 // The Hermes plugin (src/plugin/index.js) against the in-process mock Hermes server.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPlugin, createClock } from './env.mjs';
+import { loadPlugin, createClock, memoryStorage } from './env.mjs';
 
 const S = {
   QUEUED: 1, SUBMITTING: 2, ACCEPTED: 3, WORKING: 4, APPROVAL: 5, ANSWERED: 6,
@@ -394,7 +394,7 @@ test('settings snapshot shows items with previews, notes, memos and speech state
   assert.equal(snap.memos[0].status, 'sent');
   assert.equal(snap.stt.status, 'ready');
   assert.equal(snap.cfg.idleHours, 4);
-  assert.equal(snap.cfg.sttMode, 'phone');
+  assert.equal(snap.cfg.sttMode, 'auto');
   const cleared = await p.config({ type: 'clearNotes' });
   assert.deepEqual(cleared.notes, []);
   const fresh = await p.config({ type: 'newConversation' });
@@ -413,10 +413,24 @@ test('clear history drops finished items and keeps the ones still open', async (
   assert.equal((await p.rpc('get', { rid: 2 })).state, S.APPROVAL);
 });
 
+test('speech saved as the old default moves to auto; a choice made since is kept', async () => {
+  const old = memoryStorage();
+  old.setItem('hp2.cfg', JSON.stringify({ url: 'https://hermes.test', sttMode: 'phone' }));
+  const p = loadPlugin({ storage: old });
+  assert.equal((await p.rpc('status')).stt.mode, 'auto');
+  await p.config({ type: 'save', cfg: { sttMode: 'phone' } });
+  assert.equal((await p.rpc('status')).stt.mode, 'phone');
+  assert.equal((await loadPlugin({ storage: old }).rpc('status')).stt.mode, 'phone');
+  const pebble = memoryStorage();
+  pebble.setItem('hp2.cfg', JSON.stringify({ sttMode: 'pebble' }));
+  assert.equal((await loadPlugin({ storage: pebble }).rpc('status')).stt.mode, 'pebble');
+});
+
 test('setSpeech is the one setting the watch changes', async () => {
   const p = await ready();
   assert.equal((await p.rpc('setSpeech', { mode: 'pebble' })).stt.mode, 'pebble');
-  assert.equal((await p.rpc('setSpeech', { mode: 'anything' })).stt.mode, 'phone');
+  assert.equal((await p.rpc('setSpeech', { mode: 'phone' })).stt.mode, 'phone');
+  assert.equal((await p.rpc('setSpeech', { mode: 'anything' })).stt.mode, 'auto');
   await assert.rejects(p.rpc('nope'), (e) => e.code === 'INVALID_ARGS');
 });
 

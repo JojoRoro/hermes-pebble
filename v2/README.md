@@ -50,7 +50,10 @@ Hermes Agent API  (/health, /v1/models, /v1/runs)
   watch app is open, to PKJS (`refresh`, `sttDownload`, `sttCancel`, plus pushed download progress).
   The API key and the extra header value are write-only: they go to `Pebble.secureStorage` and are
   never sent back to the page.
-- **Speech**: by default speech is recognised on the phone. The watch streams microphone audio to
+- **Speech**: by default (Auto) a question uses standard Pebble dictation while the phone is
+  online, and the on-phone model when the phone is offline or Pebble's service cannot be reached
+  (if the model is downloaded). The other choices are always the on-phone model or always Pebble
+  dictation. Memos are always transcribed on the phone. For the on-phone model the watch streams microphone audio to
   PKJS, which runs a Moonshine or Whisper model with transformers.js and onnxruntime-web (WASM,
   single-threaded) inside the PKJS WebView. The engine is a prebuilt bundle
   (`src/pkjs/stt_engine.json`) that is evaluated at runtime; the model files

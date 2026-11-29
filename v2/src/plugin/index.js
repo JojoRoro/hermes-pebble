@@ -36,11 +36,18 @@
     extraName: '',
     brief: false,
     idleHours: 4,
-    sttMode: 'phone',            // 'phone' = on-phone model, 'pebble' = standard dictation
+    // 'auto' = Pebble dictation while the phone is online, the on-phone model when it is not;
+    // 'phone' = always the on-phone model; 'pebble' = always Pebble dictation.
+    sttMode: 'auto',
     sttModel: 'moonshine-tiny',
     sttLanguage: '',
     autoStop: true,
+    cfgVersion: 2,               // 2: 'auto' speech exists; an older saved 'phone' was the default
   };
+
+  function sttModeOf(mode) {
+    return mode === 'pebble' || mode === 'phone' ? mode : 'auto';
+  }
 
   // ---- storage ---------------------------------------------------------------------------
 
@@ -63,6 +70,10 @@
     Object.keys(DEFAULT_CFG).forEach(function (k) {
       cfg[k] = stored[k] === undefined ? DEFAULT_CFG[k] : stored[k];
     });
+    // Settings saved before 2.0.3 stored 'phone' as the default, not as a choice.
+    if (!(stored.cfgVersion >= 2) && cfg.sttMode === 'phone') cfg.sttMode = 'auto';
+    cfg.cfgVersion = DEFAULT_CFG.cfgVersion;
+    cfg.sttMode = sttModeOf(cfg.sttMode);
     return cfg;
   }
 
@@ -513,7 +524,7 @@
     /** The one preference the watch can change itself: where speech is transcribed. */
     setSpeech: function (p) {
       var cfg = loadCfg();
-      cfg.sttMode = p.mode === 'pebble' ? 'pebble' : 'phone';
+      cfg.sttMode = sttModeOf(p.mode);
       writeJson(CFG_KEY, cfg);
       return publicStatus();
     },
@@ -581,6 +592,8 @@
       cfg.url = normalizeUrl(cfg.url);
       cfg.extraName = String(cfg.extraName || '').trim();
       cfg.idleHours = Number(cfg.idleHours) || 0;
+      cfg.sttMode = sttModeOf(cfg.sttMode);
+      cfg.cfgVersion = DEFAULT_CFG.cfgVersion;
       writeJson(CFG_KEY, cfg);
       // Secrets only ever travel towards storage. An empty string leaves the saved one alone.
       if (typeof m.apiKey === 'string' && m.apiKey) await Pebble.secureStorage.setItem(KEY_API, m.apiKey);

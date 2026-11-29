@@ -149,6 +149,10 @@ export function loadPkjs(options = {}) {
   const timers = [];
   let nextTimer = 1;
   const faults = { appMessage: 0, rpc: 0 };
+  // The WebView's network state: navigator.onLine and the window's online/offline events.
+  const navigator = { onLine: true };
+  const windowListeners = {};
+  const window = { addEventListener: (name, f) => { (windowListeners[name] = windowListeners[name] || []).push(f); } };
 
   const Pebble = {
     addEventListener: (name, f) => { (listeners[name] = listeners[name] || []).push(f); },
@@ -167,7 +171,7 @@ export function loadPkjs(options = {}) {
     sendConfigMessage: (m) => { pushed.push(m); },
   };
   const context = vm.createContext({
-    Pebble, localStorage: storage, console, Date: fakeDate(clock),
+    Pebble, localStorage: storage, console, Date: fakeDate(clock), navigator, window,
     require: createRequire(PKJS_PATH),
     setTimeout: (fn, ms) => { const id = nextTimer++; timers.push({ id, at: clock.now() + (ms || 0), fn }); return id; },
     clearTimeout: (id) => { const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); },
@@ -200,6 +204,12 @@ export function loadPkjs(options = {}) {
 
   return {
     Pebble, plugin, clock, storage, sent, pushed, faults, timers, emit, run, watch,
+    /** Takes the phone on or off the network, as the WebView reports it. */
+    async setOnline(on) {
+      navigator.onLine = on;
+      (windowListeners[on ? 'online' : 'offline'] || []).forEach((f) => f({}));
+      await run(0);
+    },
     of: (op) => sent.filter((m) => m.op === op),
     clear: () => { sent.length = 0; },
   };

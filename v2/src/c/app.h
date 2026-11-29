@@ -43,7 +43,8 @@ enum {
 
 #define ASK_NEW_CONV 1
 
-enum { MODEL_STATUS = 0, MODEL_DOWNLOAD = 1, MODEL_CANCEL = 2, MODEL_USE_PEBBLE = 3, MODEL_USE_PHONE = 4 };
+enum { MODEL_STATUS = 0, MODEL_DOWNLOAD = 1, MODEL_CANCEL = 2, MODEL_USE_PEBBLE = 3, MODEL_USE_PHONE = 4,
+       MODEL_USE_AUTO = 5 };
 enum { FINAL_OK = 0, FINAL_EMPTY = 1, FINAL_UNAVAILABLE = 2 };
 enum { MEMO_ACK_CONTINUE = 0, MEMO_ACK_STORED = 1, MEMO_ACK_RESTART = 2 };
 
@@ -52,8 +53,10 @@ enum { MEMO_ACK_CONTINUE = 0, MEMO_ACK_STORED = 1, MEMO_ACK_RESTART = 2 };
 #define PF_STT_PHONE    (1 << 2)
 #define PF_MODEL_READY  (1 << 3)
 #define PF_DOWNLOADING  (1 << 4)
+#define PF_STT_AUTO     (1 << 5)   // with PF_STT_PHONE: Pebble dictation online, the model offline
 #define PF_CONV_ACTIVE  (1 << 6)
 #define PF_MODEL_ERROR  (1 << 7)
+#define PF_ONLINE       (1 << 8)   // the phone has a network
 
 // Request states. 0 exists only on the watch.
 typedef enum {
@@ -94,7 +97,7 @@ void comm_hello(void);
 
 typedef struct {
   bool seen;                   // the phone side answered since launch
-  uint8_t flags;
+  uint16_t flags;
   uint8_t percent;
   int32_t idle_min;
   char model[24];
@@ -143,6 +146,8 @@ void ask_start(void);
 void listen_push(void);
 void listen_on_msg(const Msg *m);
 void dictation_start(void);
+// Pebble dictation that, if it fails for want of a network, goes on to the on-phone model.
+void dictation_start_auto(void);
 void listen_deinit(void);
 void review_push(const char *text);
 void review_push_draft(int32_t rid, const char *text);

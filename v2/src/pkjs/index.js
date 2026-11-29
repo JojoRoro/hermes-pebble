@@ -94,12 +94,21 @@ var lastSubmit = 0;
 var pollTimer = null;
 var polling = false;
 
+/** Whether the phone has a network. A runtime that cannot tell counts as online. */
+function online() {
+  return typeof navigator === 'undefined' || navigator.onLine !== false;
+}
+
 function stateFlags() {
   var flags = 0;
   if (status && status.configured) flags |= PF.CONFIGURED;
   if (status && status.conv && status.conv.active) flags |= PF.CONV_ACTIVE;
   if (Stt.supported()) flags |= PF.STT_SUPPORT;
-  if (!status || status.stt.mode !== 'pebble') flags |= PF.STT_PHONE;
+  // STT_PHONE: the on-phone model may be used (always, or offline only when STT_AUTO is set too).
+  var mode = status ? status.stt.mode : 'auto';
+  if (mode !== 'pebble') flags |= PF.STT_PHONE;
+  if (mode === 'auto') flags |= PF.STT_AUTO;
+  if (online()) flags |= PF.ONLINE;
   if (stt.status === 'ready') flags |= PF.MODEL_READY;
   if (stt.status === 'downloading') flags |= PF.DOWNLOADING;
   if (stt.status === 'error') flags |= PF.MODEL_ERROR;
@@ -682,8 +691,8 @@ function onModel(m) {
     stt.download();
   } else if (m.a === 2) {
     stt.cancel();
-  } else if (m.a === 3 || m.a === 4) {
-    rpc('setSpeech', { mode: m.a === 3 ? 'pebble' : 'phone' }).then(function (result) {
+  } else if (m.a === 3 || m.a === 4 || m.a === 5) {
+    rpc('setSpeech', { mode: m.a === 3 ? 'pebble' : m.a === 4 ? 'phone' : 'auto' }).then(function (result) {
       status = result;
       sendState();
     }, function () { sendState(); });
@@ -765,3 +774,9 @@ Pebble.addEventListener('configmessage', function (e) {
 Pebble.addEventListener('ready', function () {
   send(P.READY, {});
 });
+
+// The watch picks Pebble dictation or the on-phone model from ONLINE, so tell it when that changes.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('online', function () { if (status) sendState(); });
+  window.addEventListener('offline', function () { if (status) sendState(); });
+}

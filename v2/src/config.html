@@ -118,7 +118,7 @@
   .status.bad { color: var(--bad); }
   .status:empty { display: none; }
 
-  .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-top: 10px; }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-top: 10px; }
   .seg label { position: relative; display: block; padding: 11px 10px; text-align: center; cursor: pointer; background: var(--field); font-size: 14px; }
   .seg label + label { border-left: 1px solid var(--line); }
   .seg input { position: absolute; opacity: 0; inset: 0; margin: 0; cursor: pointer; }
@@ -270,6 +270,7 @@
     <fieldset style="border:0;margin:0;padding:0">
       <legend class="name">Recognition</legend>
       <div class="seg">
+        <label><input type="radio" name="mode" value="auto"><b>Auto</b><small>Pebble, phone offline</small></label>
         <label><input type="radio" name="mode" value="phone"><b>On this phone</b><small>Offline model</small></label>
         <label><input type="radio" name="mode" value="pebble"><b>Pebble dictation</b><small>Pebble's service</small></label>
       </div>
@@ -350,7 +351,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.2';
+  var VERSION = '2.0.3';
   // A copy of src/pkjs/stt_catalog.json (and the runtime size from stt_engine.json): this page has
   // to work before the watch app's JavaScript has ever run. test/config.test.mjs keeps it in step.
   var RUNTIME_BYTES = 14264838;
@@ -714,12 +715,15 @@
     $('dl-start').textContent = status === 'error' ? 'Try again' : 'Download now';
     $('dl-cancel').hidden = status !== 'downloading' || !canAct;
 
-    var phone = cfg.sttMode !== 'pebble';
+    var mode = cfg.sttMode === 'pebble' || cfg.sttMode === 'phone' ? cfg.sttMode : 'auto';
     $('mode-hint').textContent = unsupported
       ? 'This phone uses Pebble dictation whatever is chosen here.'
-      : phone ? 'Recognised on this phone with the model below. Works offline once downloaded.'
-        : 'Recognised by Pebble\'s dictation service. Needs the phone to be online.';
-    $('about-stt').textContent = phone && !unsupported ? model.name + ' (' + chipText.toLowerCase() + ')' : 'Pebble dictation';
+      : mode === 'auto' ? 'Pebble dictation while the phone is online; the model below when it is not, or when Pebble\'s service cannot be reached.'
+        : mode === 'phone' ? 'Recognised on this phone with the model below. Works offline once downloaded.'
+          : 'Recognised by Pebble\'s dictation service. Needs the phone to be online.';
+    $('about-stt').textContent = unsupported || mode === 'pebble' ? 'Pebble dictation'
+      : mode === 'auto' ? 'Auto: Pebble dictation, ' + model.name + ' offline (' + chipText.toLowerCase() + ')'
+        : model.name + ' (' + chipText.toLowerCase() + ')';
   }
 
   $('dl-start').addEventListener('click', function () {
@@ -952,7 +956,7 @@
         (conv.idleMin >= 0 ? ', last one ' + (conv.idleMin < 1 ? 'just now' : conv.idleMin < 120 ? conv.idleMin + ' min ago' : Math.floor(conv.idleMin / 60) + ' h ago') : '') + '.'
       : 'No conversation in progress. The next question starts one.';
 
-    Array.prototype.forEach.call(document.querySelectorAll('input[name=mode]'), function (r) { r.checked = r.value === (c.sttMode === 'pebble' ? 'pebble' : 'phone'); });
+    Array.prototype.forEach.call(document.querySelectorAll('input[name=mode]'), function (r) { r.checked = r.value === (c.sttMode === 'pebble' || c.sttMode === 'phone' ? c.sttMode : 'auto'); });
     Array.prototype.forEach.call(document.querySelectorAll('input[name=model]'), function (r) { r.checked = r.value === modelById(c.sttModel).id; });
     markChecked();
     $('lang').value = c.sttLanguage || '';

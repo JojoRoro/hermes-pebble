@@ -1,4 +1,5 @@
-// Asking: live transcription on the phone, Pebble dictation as the fallback, and the review step.
+// Asking: Pebble dictation or live transcription on the phone, each the other's fallback, and the
+// review step.
 #include "app.h"
 #include "ui.h"
 
@@ -252,11 +253,43 @@ void listen_on_msg(const Msg *m) {
 // ---- Pebble dictation ----------------------------------------------------------------------
 
 static DictationSession *s_dictation;
+static bool s_dictation_fallback;   // this session's failures go on to the on-phone model
+
+static bool phone_model_usable(void) {
+  const uint16_t f = g_phone.flags;
+  return (f & PF_STT_SUPPORT) && (f & PF_STT_PHONE) && (f & PF_MODEL_READY);
+}
+
+static void listen_instead(void) {
+  if (dialog_open()) dialog_pop();
+  listen_push();
+}
 
 static void dictated(DictationSession *session, DictationSessionStatus status, char *transcription,
                      void *context) {
   if (status == DictationSessionStatusSuccess && transcription && transcription[0]) {
     review_push(transcription);
+    return;
+  }
+  // Without a fallback the system's own error dialogs have already spoken.
+  if (!s_dictation_fallback) return;
+  switch (status) {
+    case DictationSessionStatusFailureTranscriptionRejected:
+      return;                       // the user backed out
+    case DictationSessionStatusFailureConnectivityError:
+    case DictationSessionStatusFailureRecognizerError:
+      // Pebble's service cannot be reached: the phone model needs no network.
+      listen_push();
+      return;
+    default:
+      dialog_push(&(DialogSpec){
+        .label = "SPEECH", .progress = -1,
+        .title = status == DictationSessionStatusFailureNoSpeechDetected ? "No speech heard"
+                                                                         : "Dictation failed",
+        .body = "Try Pebble dictation again, or transcribe on the phone instead.",
+        .select_icon = ICON_MIC, .select_label = "Try again", .on_select = dictation_start_auto,
+        .down_icon = ICON_CHECK, .down_label = "Phone model", .on_down = listen_instead });
+      return;
   }
 }
 
@@ -265,7 +298,7 @@ void listen_deinit(void) {
   s_dictation = NULL;
 }
 
-void dictation_start(void) {
+static void dictation_begin(bool fallback) {
   if (dialog_open()) dialog_pop();
   if (!s_dictation) s_dictation = dictation_session_create(TEXT_MAX, dictated, NULL);
   if (!s_dictation) {
@@ -273,11 +306,17 @@ void dictation_start(void) {
                                .body = "Pebble dictation is not available right now." });
     return;
   }
-  // The review screen is the confirmation step, so the system's own is skipped.
+  // The review screen is the confirmation step, so the system's own is skipped. With a fallback
+  // the first error ends the session, so the phone model can take over at once.
+  s_dictation_fallback = fallback;
   dictation_session_enable_confirmation(s_dictation, false);
-  dictation_session_enable_error_dialogs(s_dictation, true);
+  dictation_session_enable_error_dialogs(s_dictation, !fallback);
   dictation_session_start(s_dictation);
 }
+
+void dictation_start(void) { dictation_begin(false); }
+
+void dictation_start_auto(void) { dictation_begin(phone_model_usable()); }
 
 // ---- review --------------------------------------------------------------------------------
 

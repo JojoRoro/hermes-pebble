@@ -153,7 +153,7 @@ static void resend_draft(void) {
 static void on_state(const Msg *m) {
   const bool first = !g_phone.seen;
   g_phone.seen = true;
-  g_phone.flags = (uint8_t)m->a;
+  g_phone.flags = (uint16_t)m->a;
   g_phone.percent = (uint8_t)m->b;
   g_phone.idle_min = m->c;
   strncpy(g_phone.model, m->txt, sizeof(g_phone.model) - 1);

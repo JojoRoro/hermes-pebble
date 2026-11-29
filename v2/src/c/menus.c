@@ -55,7 +55,7 @@ static void model_download(void) {
 
 static void model_use_pebble(void) {
   comm_send(W_MODEL, 0, MODEL_USE_PEBBLE, 0, 0, NULL, NULL, 0);
-  g_phone.flags &= ~PF_STT_PHONE;
+  g_phone.flags &= ~(PF_STT_PHONE | PF_STT_AUTO);
   const bool listen = s_model_then_listen;
   dialog_pop();
   if (listen) dictation_start();
@@ -64,6 +64,13 @@ static void model_use_pebble(void) {
 static void model_use_phone(void) {
   comm_send(W_MODEL, 0, MODEL_USE_PHONE, 0, 0, NULL, NULL, 0);
   g_phone.flags |= PF_STT_PHONE;
+  g_phone.flags &= ~PF_STT_AUTO;
+  model_show();
+}
+
+static void model_use_auto(void) {
+  comm_send(W_MODEL, 0, MODEL_USE_AUTO, 0, 0, NULL, NULL, 0);
+  g_phone.flags |= PF_STT_PHONE | PF_STT_AUTO;
   model_show();
 }
 
@@ -81,16 +88,35 @@ static void model_cancel(void) {
 static void model_show(void) {
   static char body[160];
   DialogSpec spec = { .label = "SPEECH", .progress = -1, .on_close = model_closed };
-  const uint8_t f = g_phone.flags;
+  const uint16_t f = g_phone.flags;
   if (!(f & PF_STT_SUPPORT)) {
     spec.title = "Pebble dictation";
     spec.body = "This phone cannot run the offline speech model, so Hermes uses Pebble dictation.";
   } else if (!(f & PF_STT_PHONE)) {
     spec.title = "Pebble dictation";
-    spec.body = "Hermes can transcribe on your phone instead, with no cloud service.";
+    spec.body = "Always Pebble dictation. Auto uses it while the phone is online and the phone model when not.";
     spec.select_icon = ICON_CHECK;
-    spec.select_label = "Use phone model";
-    spec.on_select = model_use_phone;
+    spec.select_label = "Use Auto";
+    spec.on_select = model_use_auto;
+  } else if ((f & PF_STT_AUTO) && !(f & PF_DOWNLOADING)) {
+    spec.title = "Auto speech";
+    if (f & PF_MODEL_READY) {
+      snprintf(body, sizeof(body), "Pebble dictation while the phone is online, %s when it is not.",
+               g_phone.model);
+      spec.select_icon = ICON_CHECK;
+      spec.select_label = "Phone model only";
+      spec.on_select = model_use_phone;
+    } else {
+      snprintf(body, sizeof(body), "%sPebble dictation while online. Get %s (%s) to ask offline too.",
+               (f & PF_MODEL_ERROR) ? "Download failed. " : "", g_phone.model, g_phone.model_size);
+      spec.select_icon = ICON_DOWN;
+      spec.select_label = (f & PF_MODEL_ERROR) ? "Try again" : "Download";
+      spec.on_select = model_download;
+    }
+    spec.body = body;
+    spec.down_icon = ICON_CLOSE;
+    spec.down_label = "Pebble only";
+    spec.on_down = model_use_pebble;
   } else if (f & PF_DOWNLOADING) {
     snprintf(body, sizeof(body), "%s, %s. Keep Hermes open till it is done.", g_phone.model,
              g_phone.model_size);
@@ -111,8 +137,8 @@ static void model_show(void) {
     spec.title = "Offline speech is on";
     spec.body = body;
     spec.down_icon = ICON_CLOSE;
-    spec.down_label = "Use Pebble dictation";
-    spec.on_down = model_use_pebble;
+    spec.down_label = "Use Auto";
+    spec.on_down = model_use_auto;
   } else {
     snprintf(body, sizeof(body), "%s%s, %s. Runs on your phone, no cloud.",
              (f & PF_MODEL_ERROR) ? "Download failed. " : "", g_phone.model, g_phone.model_size);
@@ -122,8 +148,8 @@ static void model_show(void) {
     spec.select_label = (f & PF_MODEL_ERROR) ? "Try again" : "Download";
     spec.on_select = model_download;
     spec.down_icon = ICON_CLOSE;
-    spec.down_label = "Pebble dictation";
-    spec.on_down = model_use_pebble;
+    spec.down_label = "Use Auto";
+    spec.on_down = model_use_auto;
   }
   dialog_push(&spec);
   s_model_open = true;
@@ -136,7 +162,7 @@ void model_push(void) {
 
 void model_on_state(void) {
   if (!s_model_open || !dialog_open()) return;
-  const uint8_t f = g_phone.flags;
+  const uint16_t f = g_phone.flags;
   if ((f & PF_DOWNLOADING) && !(f & PF_MODEL_ERROR)) {
     dialog_update(NULL, NULL, g_phone.percent);
     return;
@@ -168,8 +194,13 @@ void ask_start(void) {
     need("Set up Hermes", "In the Pebble app, open Hermes 2 settings and enter your server address and API key.");
     return;
   }
-  const uint8_t f = g_phone.flags;
-  if ((f & PF_STT_PHONE) && (f & PF_STT_SUPPORT)) {
+  const uint16_t f = g_phone.flags;
+  if (f & PF_STT_AUTO) {
+    // Pebble's service is the better recogniser; the phone model is for when it is out of reach.
+    const bool model = (f & PF_STT_SUPPORT) && (f & PF_MODEL_READY);
+    if (model && !(f & PF_ONLINE)) listen_push();
+    else dictation_start_auto();
+  } else if ((f & PF_STT_PHONE) && (f & PF_STT_SUPPORT)) {
     if (f & PF_MODEL_READY) {
       listen_push();
     } else {
@@ -218,6 +249,9 @@ static void settings_row(int index, ListRow *row) {
       if (!g_phone.seen) snprintf(row->sub, sizeof(row->sub), "Waiting for phone");
       else if (!(g_phone.flags & PF_STT_PHONE) || !(g_phone.flags & PF_STT_SUPPORT))
         snprintf(row->sub, sizeof(row->sub), "Pebble dictation");
+      else if ((g_phone.flags & PF_STT_AUTO) && !(g_phone.flags & PF_DOWNLOADING))
+        snprintf(row->sub, sizeof(row->sub), (g_phone.flags & PF_MODEL_READY)
+                 ? "Auto: Pebble, offline model" : "Auto: Pebble when online");
       else if (g_phone.flags & PF_DOWNLOADING)
         snprintf(row->sub, sizeof(row->sub), "Downloading %d%%", g_phone.percent);
       else if (g_phone.flags & PF_MODEL_READY)
@@ -240,7 +274,7 @@ static void settings_row(int index, ListRow *row) {
       break;
     case SET_ABOUT:
       snprintf(row->title, sizeof(row->title), "Hermes 2");
-      snprintf(row->sub, sizeof(row->sub), "Version 2.0.2");
+      snprintf(row->sub, sizeof(row->sub), "Version 2.0.3");
       break;
   }
 }

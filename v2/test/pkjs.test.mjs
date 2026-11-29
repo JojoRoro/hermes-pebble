@@ -19,6 +19,8 @@ test('ready, hello and state', async () => {
   const state = pk.of(P.STATE).at(-1);
   assert.equal(state.a & PF.CONFIGURED, PF.CONFIGURED);
   assert.equal(state.a & PF.STT_PHONE, PF.STT_PHONE);
+  assert.equal(state.a & PF.STT_AUTO, PF.STT_AUTO, 'auto speech by default');
+  assert.equal(state.a & PF.ONLINE, PF.ONLINE);
   assert.equal(state.a & PF.STT_SUPPORT, 0, 'no on-phone speech under Node');
   assert.equal(state.txt, 'Moonshine Tiny');
   await pk.watch(W.PING, { a: 9 });
@@ -185,13 +187,26 @@ test('new conversation from the watch', async () => {
   assert.equal(pk.of(P.STATE).at(-1).a & PF.CONV_ACTIVE, 0);
 });
 
-test('the watch switches speech to Pebble dictation and back', async () => {
+test('the watch switches speech between Pebble dictation, the phone model and auto', async () => {
   const pk = await bridge();
   await pk.watch(W.MODEL, { a: 3 });
-  assert.equal(pk.of(P.STATE).at(-1).a & PF.STT_PHONE, 0);
+  assert.equal(pk.of(P.STATE).at(-1).a & (PF.STT_PHONE | PF.STT_AUTO), 0);
   assert.equal(pk.storage.json('hp2.cfg').sttMode, 'pebble');
   await pk.watch(W.MODEL, { a: 4 });
-  assert.equal(pk.of(P.STATE).at(-1).a & PF.STT_PHONE, PF.STT_PHONE);
+  assert.equal(pk.of(P.STATE).at(-1).a & (PF.STT_PHONE | PF.STT_AUTO), PF.STT_PHONE);
+  assert.equal(pk.storage.json('hp2.cfg').sttMode, 'phone');
+  await pk.watch(W.MODEL, { a: 5 });
+  assert.equal(pk.of(P.STATE).at(-1).a & (PF.STT_PHONE | PF.STT_AUTO), PF.STT_PHONE | PF.STT_AUTO);
+  assert.equal(pk.storage.json('hp2.cfg').sttMode, 'auto');
+});
+
+test('the watch hears when the phone goes off and back on the network', async () => {
+  const pk = await bridge();
+  pk.clear();
+  await pk.setOnline(false);
+  assert.equal(pk.of(P.STATE).at(-1).a & PF.ONLINE, 0);
+  await pk.setOnline(true);
+  assert.equal(pk.of(P.STATE).at(-1).a & PF.ONLINE, PF.ONLINE);
 });
 
 // ---- memos and notes ---------------------------------------------------------------------------
