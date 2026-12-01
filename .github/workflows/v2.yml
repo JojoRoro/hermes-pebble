@@ -1,7 +1,8 @@
 name: Hermes 2 watchapp
 
-# Builds the plugin-based v2 app (v2/) on every push to main. v1 keeps its own
-# tag-driven workflow in android.yml; the two never share tags or artifacts.
+# Builds the plugin-based v2 app (v2/) on every push to main and publishes each new version once
+# as a pebble2-<version> release. v1's workflow is kept as android.yml.disabled, which GitHub
+# does not run; rename it back to android.yml to build v1 again.
 
 on:
   push:

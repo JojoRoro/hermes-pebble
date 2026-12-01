@@ -1,17 +1,22 @@
 # Repository release preference
 
 The user has explicitly requested that completed app changes in this repository
-be tagged and pushed so GitHub Actions builds and publishes the Android APK.
+be pushed so GitHub Actions builds and publishes the Hermes 2 watchapp (`v2/`).
 Treat this as standing authorization for that release workflow; do not stop at
 a local build or ask for the same permission again.
 
-- Validate the intended changes before releasing and commit only relevant files.
-- Keep Android `versionName`, Android `versionCode`, and the watch version in
-  `package.json` consistent. Increment versions for each new app release.
-- Push the release commit to `origin`, create an unused annotated `v*` version
-  tag, and push that tag. The Android workflow is triggered by tag pushes, not
-  ordinary pushes to `main`.
-- Never move or overwrite an existing release tag. Check remote state first.
+- Validate the intended changes before releasing (`npm test` and `pebble build`
+  in `v2/`) and commit only relevant files.
+- Keep the version in `v2/package.json`, the watch's About row
+  (`v2/src/c/menus.c`) and the settings page (`v2/src/config.html`) consistent.
+  Increment the version for each new app release.
+- Push the release commit to `origin` `main`. `.github/workflows/v2.yml` runs on
+  pushes to `main` that touch `v2/` and publishes a `pebble2-<version>`
+  pre-release once per version. Do not create release tags by hand, and never
+  move or overwrite an existing one.
 - Verify the workflow and release result and report its link or any failure.
+
+v1 (the Android companion, `v*` tags) is no longer built: its workflow is kept
+as `.github/workflows/android.yml.disabled`. Do not release v1 unless asked.
 
 Documentation-only changes do not require a separate app release unless asked.
