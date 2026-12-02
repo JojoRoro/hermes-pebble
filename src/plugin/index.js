@@ -248,6 +248,16 @@
     return String(e.message || e.code || 'Hermes reported an error').slice(0, 160);
   }
 
+  function approvalInfo(run) {
+    var a = (run && (run.approval || run.pending_approval)) || null;
+    if (!a || typeof a !== 'object') return { requestId: '', text: '' };
+    var requestId = String(a.request_id || a.approval_id || '').trim();
+    var desc = String(a.description || a.reason || a.summary || a.message || '').trim();
+    var cmd = String(a.command || a.tool || '').trim();
+    var raw = desc && cmd && desc.indexOf(cmd) < 0 ? desc + ': ' + cmd : (desc || cmd);
+    return { requestId: requestId, text: watchText(raw).slice(0, 240) };
+  }
+
   function summary(item) {
     return {
       rid: item.rid,
@@ -255,6 +265,7 @@
       q: item.q,
       src: item.src,
       err: item.err || '',
+      approval: item.approval && item.approval.text ? item.approval.text : '',
       bytes: utf8Length(item.answer || ''),
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
@@ -357,25 +368,29 @@
     var run = reply.body;
     learnSession(item, run);
     var status = String(run.status || '').toLowerCase();
-    if (status === 'completed') {
-      item.answer = watchText(outputText(run)).slice(0, MAX_ANSWER) || '(Hermes finished without a reply.)';
-      touch(item, S.ANSWERED);
-      var conv = loadConv();
-      if (item.gen === conv.gen) { conv.lastAt = Date.now(); writeJson(CONV_KEY, conv); }
-    } else if (status === 'failed' || status === 'interrupted') {
-      touch(item, S.FAILED, runError(run) || (status === 'interrupted' ? 'Hermes was interrupted' : 'Hermes could not finish'));
-    } else if (status === 'cancelled') {
-      touch(item, item.stopAsked ? S.STOPPED : S.CANCELLED);
-    } else if (status === 'waiting_for_approval') {
+    if (status === 'waiting_for_approval') {
+      item.approval = approvalInfo(run);
       touch(item, S.APPROVAL);
-    } else if (status === 'stopping') {
-      touch(item, S.STOPPING);
-    } else if (status === 'running') {
-      touch(item, item.stopAsked ? S.STOPPING : S.WORKING);
-    } else if (status === 'queued' || status === 'started') {
-      touch(item, S.ACCEPTED);
     } else {
-      touch(item, S.UNKNOWN, status ? 'Hermes reports "' + status + '"' : '');
+      item.approval = null;
+      if (status === 'completed') {
+        item.answer = watchText(outputText(run)).slice(0, MAX_ANSWER) || '(Hermes finished without a reply.)';
+        touch(item, S.ANSWERED);
+        var conv = loadConv();
+        if (item.gen === conv.gen) { conv.lastAt = Date.now(); writeJson(CONV_KEY, conv); }
+      } else if (status === 'failed' || status === 'interrupted') {
+        touch(item, S.FAILED, runError(run) || (status === 'interrupted' ? 'Hermes was interrupted' : 'Hermes could not finish'));
+      } else if (status === 'cancelled') {
+        touch(item, item.stopAsked ? S.STOPPED : S.CANCELLED);
+      } else if (status === 'stopping') {
+        touch(item, S.STOPPING);
+      } else if (status === 'running') {
+        touch(item, item.stopAsked ? S.STOPPING : S.WORKING);
+      } else if (status === 'queued' || status === 'started') {
+        touch(item, S.ACCEPTED);
+      } else {
+        touch(item, S.UNKNOWN, status ? 'Hermes reports "' + status + '"' : '');
+      }
     }
   }
 
@@ -516,6 +531,36 @@
       return summary(item);
     },
 
+    approve: async function (p) {
+      var choice = String((p && p.choice) || '').trim().toLowerCase();
+      if (choice !== 'once' && choice !== 'session' && choice !== 'always' && choice !== 'deny') {
+        throw new Problem('config', 'Unknown approval choice');
+      }
+      var items = loadItems();
+      var item = items.filter(function (i) { return i.rid === p.rid; })[0];
+      if (!item) return { missing: true, rid: p.rid };
+      if (item.state === S.APPROVAL && item.runId) {
+        var cfg = loadCfg();
+        var body = { choice: choice };
+        if (item.approval && item.approval.requestId) body.request_id = item.approval.requestId;
+        try {
+          var reply = await call(cfg, 'POST', '/v1/runs/' + encodeURIComponent(item.runId) + '/approval', body);
+          if (reply.status >= 200 && reply.status < 300) {
+            item.approval = null;
+            touch(item, S.WORKING);
+          } else if (reply.status === 409) {
+            await refreshRun(cfg, item);
+          } else {
+            item.err = errorText(reply) || 'Hermes refused the approval (HTTP ' + reply.status + ')';
+          }
+        } catch (problem) {
+          item.err = problem.message;
+        }
+        saveItems(items);
+      }
+      return summary(item);
+    },
+
     newConversation: function () {
       writeJson(CONV_KEY, freshConv(loadConv()));
       return { conv: convStatus(loadCfg()) };
@@ -605,6 +650,11 @@
     },
 
     test: function () { return testConnection(); },
+
+    approve: async function (m) {
+      await rpc.approve({ rid: Number(m.rid), choice: m.choice });
+      return settingsSnapshot();
+    },
 
     newConversation: function () {
       rpc.newConversation();

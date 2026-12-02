@@ -274,7 +274,7 @@ static void settings_row(int index, ListRow *row) {
       break;
     case SET_ABOUT:
       snprintf(row->title, sizeof(row->title), "Hermes 2");
-      snprintf(row->sub, sizeof(row->sub), "Version 2.0.4");
+      snprintf(row->sub, sizeof(row->sub), "Version 2.0.5");
       break;
   }
 }

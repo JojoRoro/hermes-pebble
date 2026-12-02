@@ -178,6 +178,21 @@ test('stop a running request from the watch', async () => {
   assert.equal(pk.of(P.ITEM).at(-1).a, STATE.STOPPED);
 });
 
+test('approve a waiting request from the watch', async () => {
+  const pk = await bridge();
+  await pk.watch(W.ASK, { rid: 61, a: 0, txt: 'needs approval' });
+  await pk.run(10000);
+  const waiting = pk.of(P.ITEM).filter((m) => m.rid === 61).at(-1);
+  assert.equal(waiting.a, STATE.APPROVAL);
+  assert.match(waiting.txt2, /Run a guarded step/);
+
+  pk.clear();
+  await pk.watch(W.APPROVE, { rid: 61, a: 1 });
+  assert.equal(pk.of(P.ITEM)[0].a, STATE.WORKING);
+  await pk.run(10000);
+  assert.equal(pk.of(P.ITEM).at(-1).a, STATE.ANSWERED);
+});
+
 test('new conversation from the watch', async () => {
   const pk = await bridge();
   await pk.watch(W.ASK, { rid: 1, txt: 'first', a: 0 });

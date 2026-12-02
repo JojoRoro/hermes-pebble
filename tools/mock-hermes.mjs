@@ -52,8 +52,17 @@ export function createMock(apiKey = 'test-key', clock = () => Date.now()) {
       else status = run.kind === 'fail' ? 'failed' : 'completed';
     }
     const body = { object: 'hermes.run', run_id: run.id, status, session_id: run.sessionId, model: 'hermes-agent' };
+    if (status === 'waiting_for_approval') {
+      body.approval = {
+        request_id: 'req_' + run.id,
+        description: 'Run a guarded step',
+        command: 'check-off investing tasks',
+        choices: ['once', 'session', 'always', 'deny'],
+      };
+    }
     if (status === 'completed') {
       body.output = run.kind === 'long' ? LONG
+        : run.approvalChoice === 'deny' ? 'Understood, I did not run that step.'
         : `You said: “${run.input}”. This is turn ${run.turn} of the conversation — all good.`;
     }
     if (status === 'failed') body.error = { message: 'The tool crashed while reading your calendar' };
@@ -83,15 +92,31 @@ export function createMock(apiKey = 'test-key', clock = () => Date.now()) {
       if (key) byKey.set(key, run.id);
       return [202, { run_id: run.id, status: 'started' }];
     }
-    const match = /^\/v1\/runs\/([^/]+)(\/stop)?$/.exec(path);
+    const match = /^\/v1\/runs\/([^/]+)(\/stop|\/approval)?$/.exec(path);
     if (match) {
       const run = runs.get(match[1]);
       if (!run) return [404, { error: { message: 'Unknown run' } }];
-      if (match[2] && method === 'POST') {
+      if (match[2] === '/stop' && method === 'POST') {
         if (view(run).status !== 'completed') run.status = 'cancelled';
         return [200, { status: 'stopping' }];
       }
-      if (method === 'GET') return [200, view(run)];
+      if (match[2] === '/approval' && method === 'POST') {
+        const choice = String((body && body.choice) || '').trim().toLowerCase();
+        if (!['once', 'session', 'always', 'deny'].includes(choice)) {
+          return [400, { error: { message: 'Invalid approval choice' } }];
+        }
+        if (view(run).status !== 'waiting_for_approval') {
+          return [409, { error: { message: 'Run has no pending approval' } }];
+        }
+        run.approvalChoice = choice;
+        run.kind = 'ok';
+        run.createdAt = clock() - 2000;
+        return [200, {
+          object: 'hermes.run.approval_response', run_id: run.id, choice,
+          ...(body.request_id ? { request_id: body.request_id } : {}), resolved: 1,
+        }];
+      }
+      if (!match[2] && method === 'GET') return [200, view(run)];
     }
     return [404, { error: { message: 'Not found' } }];
   }

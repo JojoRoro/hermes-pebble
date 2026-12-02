@@ -197,7 +197,7 @@ static void draw(Layer *layer, GContext *ctx) {
     switch (s_state) {
       case ST_WAITING_PHONE: hint = "Saved on the watch until your phone has it."; break;
       case ST_QUEUED: hint = "On your phone, waiting to reach Hermes."; break;
-      case ST_APPROVAL: hint = "Hermes is waiting for you to approve a step. Do that in Hermes."; break;
+      case ST_APPROVAL: hint = "Middle: approve once.\nMenu: deny or stop."; break;
       case ST_STOPPED: hint = "You stopped it. Work already done stays done."; break;
       case ST_CANCELLED: hint = "It was cancelled before it finished."; break;
       case ST_UNKNOWN: hint = "Hermes may or may not have done this. Check before asking again."; break;
@@ -209,7 +209,9 @@ static void draw(Layer *layer, GContext *ctx) {
   ui_text(ctx, hint, F18, GRect(12, y, SCREEN_W - 26 - RAIL_W, SCREEN_H - 6 - y), C_DIM,
           GTextAlignmentLeft, GTextOverflowModeTrailingEllipsis);
 
-  if (working || s_state == ST_STOPPING) {
+  if (s_state == ST_APPROVAL) {
+    ui_rail(ctx, ICON_NONE, ICON_CHECK, ICON_MENU, false);
+  } else if (working || s_state == ST_STOPPING) {
     ui_rail(ctx, ICON_NONE, s_state == ST_STOPPING ? ICON_NONE : ICON_STOP, ICON_MENU, false);
   } else {
     ui_rail(ctx, ICON_NONE, ICON_MENU, ICON_NONE, false);
@@ -249,6 +251,18 @@ static void set_state(int state) {
 
 // ---- actions -------------------------------------------------------------------------------
 
+static void send_approval(int choice, const char *detail) {
+  comm_send(W_APPROVE, s_rid, choice, 0, 0, NULL, NULL, 0);
+  strncpy(s_detail, detail, sizeof(s_detail) - 1);
+  s_detail[sizeof(s_detail) - 1] = 0;
+  set_state(ST_WORKING);
+  redraw();
+}
+
+static void act_approve_once(void) { send_approval(APPROVE_ONCE, "Approving step..."); }
+static void act_approve_session(void) { send_approval(APPROVE_SESSION, "Approving for session..."); }
+static void act_deny(void) { send_approval(APPROVE_DENY, "Denying step..."); }
+
 static void act_stop(void) {
   comm_send(W_STOP, s_rid, 0, 0, 0, NULL, NULL, 0);
   if (s_state == ST_WAITING_PHONE) {
@@ -286,12 +300,18 @@ static void act_again(void) {
 }
 
 static void open_menu(void) {
-  static MenuItem items[4];
+  static MenuItem items[6];
   int n = 0;
   if (s_state == ST_ANSWERED) {
     items[n++] = (MenuItem){ "Reply to Hermes", act_reply };
     items[n++] = (MenuItem){ "New conversation", act_new };
     items[n++] = (MenuItem){ "Fetch again", act_refresh };
+  } else if (s_state == ST_APPROVAL) {
+    items[n++] = (MenuItem){ "Approve once", act_approve_once };
+    items[n++] = (MenuItem){ "Deny", act_deny };
+    items[n++] = (MenuItem){ "Approve session", act_approve_session };
+    items[n++] = (MenuItem){ "Stop", act_stop };
+    items[n++] = (MenuItem){ "Check now", act_refresh };
   } else if (state_is_final(s_state)) {
     items[n++] = (MenuItem){ "Ask again", act_again };
     items[n++] = (MenuItem){ "Check again", act_refresh };
@@ -303,7 +323,8 @@ static void open_menu(void) {
 }
 
 static void select(void) {
-  if (!state_is_final(s_state) && s_state != ST_STOPPING) act_stop();
+  if (s_state == ST_APPROVAL) act_approve_once();
+  else if (!state_is_final(s_state) && s_state != ST_STOPPING) act_stop();
   else open_menu();
 }
 
@@ -425,6 +446,9 @@ void thread_on_msg(const Msg *m) {
       if (s_state == ST_WAITING_PHONE) set_state(ST_QUEUED);
       break;
     case P_ITEM:
+      if (m->a == ST_APPROVAL && s_state != ST_APPROVAL && s_state != -1 && !quiet_time_is_active()) {
+        vibes_short_pulse();
+      }
       if (m->a == ST_ANSWERED && s_state != ST_ANSWERED) reset_text();
       set_state(m->a);
       s_total = m->b;

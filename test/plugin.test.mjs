@@ -278,11 +278,35 @@ test('a failed run reports Hermes\' error', async () => {
   assert.equal(item.err, 'The tool crashed while reading your calendar');
 });
 
-test('a run waiting for approval says so and is never approved by us', async () => {
+test('a run waiting for approval says so, is never auto-approved, and can be approved or denied', async () => {
   const p = await ready();
   const { item } = await ask(p, 1, 'needs approval');
   assert.equal(item.state, S.APPROVAL);
+  assert.match(item.approval, /Run a guarded step/);
   assert.ok(p.net.requests.every((r) => !/approv/.test(r.path)));
+
+  const approved = await p.rpc('approve', { rid: 1, choice: 'once' });
+  assert.equal(approved.state, S.WORKING);
+  const req = p.net.requests.find((r) => r.method === 'POST' && /\/approval$/.test(r.path));
+  assert.ok(req);
+  assert.equal(req.body.choice, 'once');
+  assert.ok(req.body.request_id);
+  p.clock.advance(5000);
+  const done = (await p.rpc('poll')).items.find((i) => i.rid === 1);
+  assert.equal(done.state, S.ANSWERED);
+
+  // Settings page can deny an approval too.
+  const { item: item2 } = await ask(p, 2, 'second needs approval');
+  assert.equal(item2.state, S.APPROVAL);
+  const snap = await p.config({ type: 'approve', rid: 2, choice: 'deny' });
+  assert.equal(snap.items.find((i) => i.rid === 2).state, S.WORKING);
+  p.clock.advance(5000);
+  await p.rpc('poll');
+  const final2 = await p.rpc('get', { rid: 2, withText: true });
+  assert.equal(final2.state, S.ANSWERED);
+  assert.match(final2.answer, /did not run/);
+
+  assert.deepEqual(await p.rpc('approve', { rid: 99, choice: 'once' }), { missing: true, rid: 99 });
 });
 
 test('stop: a running request ends as stopped, a queued one as cancelled', async () => {

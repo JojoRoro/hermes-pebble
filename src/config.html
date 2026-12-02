@@ -351,7 +351,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.4';
+  var VERSION = '2.0.5';
   // A copy of src/pkjs/stt_catalog.json (and the runtime size from stt_engine.json): this page has
   // to work before the watch app's JavaScript has ever run. test/config.test.mjs keeps it in step.
   var RUNTIME_BYTES = 14264838;
@@ -370,7 +370,7 @@
   ];
   var STATES = {
     1: ['Waiting to send', 'wait'], 2: ['Sending', 'wait'], 3: ['Accepted', 'wait'], 4: ['Working', 'wait'],
-    5: ['Needs approval in Hermes', 'wait'], 6: ['Answered', 'ok'], 7: ['Failed', 'bad'], 8: ['Stopped', ''],
+    5: ['Needs approval', 'wait'], 6: ['Answered', 'ok'], 7: ['Failed', 'bad'], 8: ['Stopped', ''],
     9: ['Cancelled', ''], 10: ['Outcome unknown', 'bad'], 11: ['Stopping', 'wait']
   };
   var SOURCES = { watch: 'From the watch', index: 'From Index', memo: 'Voice memo' };
@@ -749,6 +749,30 @@
       li.appendChild(top);
       li.appendChild(el('p', 'q', item.q || '(empty)'));
       if (item.err && item.state !== 6) li.appendChild(el('p', 'err', item.err));
+      if (item.state === 5) {
+        if (item.approval) li.appendChild(el('p', 'a', item.approval));
+        var actions = el('div', 'row');
+        [
+          ['Approve once', 'once', 'primary'],
+          ['Deny', 'deny', 'ghost'],
+        ].forEach(function (pair) {
+          var btn = el('button', pair[2], pair[0]);
+          btn.type = 'button';
+          btn.addEventListener('click', function () {
+            btn.disabled = true;
+            send('plugin', { type: 'approve', rid: item.rid, choice: pair[1] }).then(function (next) {
+              show(next);
+              toast(pair[1] === 'deny' ? 'Denied' : 'Approved');
+              if (up.pkjs) send('pkjs', { type: 'refresh' }).catch(function () {});
+            }, function (e) {
+              btn.disabled = false;
+              toast(errorText(e), true);
+            });
+          });
+          actions.appendChild(btn);
+        });
+        li.appendChild(actions);
+      }
       if (item.preview) {
         var answer = el('p', 'a', item.preview + (item.bytes > item.preview.length + 8 ? ' …' : ''));
         answer.title = 'Tap to show more';

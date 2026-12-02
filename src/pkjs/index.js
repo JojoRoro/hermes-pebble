@@ -89,6 +89,7 @@ function writeJson(key, value) {
 var status = null;                 // the plugin's last status
 var stt = new Stt(function () { sttChanged(); });
 var known = {};                    // rid -> last state sent to the watch
+var knownDetail = {};              // rid -> last approval detail sent to the watch
 var answers = {};                  // rid -> answer bytes
 var lastSubmit = 0;
 var pollTimer = null;
@@ -153,21 +154,27 @@ function refreshStatus() {
 // Questions the phone holds but the plugin has not taken yet.
 function outbox() { return readJson('hp2.outbox', []); }
 
+function itemDetail(item) {
+  return item.err || (item.state === STATE.APPROVAL ? item.approval || '' : '');
+}
+
 function sendItem(item) {
   known[item.rid] = item.state;
+  knownDetail[item.rid] = item.state === STATE.APPROVAL ? (item.approval || '') : '';
   send(P.ITEM, {
     rid: item.rid,
     a: item.state,
     b: item.bytes || 0,
     c: Math.max(0, Math.floor((Date.now() - (item.createdAt || Date.now())) / 1000)),
     txt: lib.clipBytes(item.q || '', 180),
-    txt2: lib.clipBytes(item.err || '', 110),
+    txt2: lib.clipBytes(itemDetail(item), 110),
   }, 'item' + item.rid);
 }
 
 function report(item) {
   var before = known[item.rid];
-  if (before === item.state && !item.err) return;
+  var approval = item.state === STATE.APPROVAL ? (item.approval || '') : '';
+  if (before === item.state && !item.err && knownDetail[item.rid] === approval) return;
   // One pulse when an answer lands while the user is waiting for it.
   if (item.state === STATE.ANSWERED && before !== undefined && before !== STATE.ANSWERED) {
     send(P.DONE, { rid: item.rid });
@@ -284,6 +291,19 @@ function onStop(m) {
   rpc('stop', { rid: m.rid }).then(function (item) {
     if (!item.missing) sendItem(item);
     schedulePoll(1500);
+  }, function (e) {
+    send(P.TOAST, { txt: problemText(e) }, 'toast');
+  });
+}
+
+function onApprove(m) {
+  var choices = { 1: 'once', 2: 'deny', 3: 'session', 4: 'always' };
+  var choice = choices[m.a];
+  if (!choice) return;
+  rpc('approve', { rid: m.rid, choice: choice }).then(function (item) {
+    if (!item.missing) sendItem(item);
+    lastSubmit = Date.now();
+    schedulePoll(1000);
   }, function (e) {
     send(P.TOAST, { txt: problemText(e) }, 'toast');
   });
@@ -706,6 +726,7 @@ Pebble.addEventListener('appmessage', function (e) {
   switch (m.op) {
     case W.HELLO:
       known = {};
+      knownDetail = {};
       refreshStatus().then(function () {
         schedulePoll(0);
         processMemos();
@@ -715,6 +736,7 @@ Pebble.addEventListener('appmessage', function (e) {
     case W.ASK: onAsk(m); break;
     case W.OPEN: onOpen(m); break;
     case W.STOP: onStop(m); break;
+    case W.APPROVE: onApprove(m); break;
     case W.RECENT: onRecent(m); break;
     case W.NEWCONV:
       rpc('newConversation').then(function (result) {
@@ -767,7 +789,10 @@ Pebble.addEventListener('configmessage', function (e) {
   }
   if (message.type === 'sttDownload') stt.download();
   if (message.type === 'sttCancel') stt.cancel();
-  if (message.type === 'refresh') refreshStatus();
+  if (message.type === 'refresh') {
+    refreshStatus();
+    schedulePoll(500);
+  }
   respond({ stt: stt.summary() });
 });
 

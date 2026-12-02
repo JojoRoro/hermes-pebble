@@ -21,6 +21,7 @@ enum {
   W_NOTE = 12,       // rid=note id, a=offset, b=total, c=crc32, bin
   W_MODEL = 13,      // a=MODEL_*
   W_PING = 14,       // a=nonce
+  W_APPROVE = 15,    // rid, a=APPROVE_*
 };
 
 // phone -> watch
@@ -45,6 +46,7 @@ enum {
 
 enum { MODEL_STATUS = 0, MODEL_DOWNLOAD = 1, MODEL_CANCEL = 2, MODEL_USE_PEBBLE = 3, MODEL_USE_PHONE = 4,
        MODEL_USE_AUTO = 5 };
+enum { APPROVE_ONCE = 1, APPROVE_DENY = 2, APPROVE_SESSION = 3, APPROVE_ALWAYS = 4 };
 enum { FINAL_OK = 0, FINAL_EMPTY = 1, FINAL_UNAVAILABLE = 2 };
 enum { MEMO_ACK_CONTINUE = 0, MEMO_ACK_STORED = 1, MEMO_ACK_RESTART = 2 };
 

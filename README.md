@@ -11,7 +11,8 @@ What it does:
 - Ask by voice, review the transcript, send. Follow-ups continue the same Hermes conversation;
   after a chosen idle time (default 4 hours) the next question starts a new one.
 - Live progress (queued, working, needs approval, answered, failed, stopped, ...). A running
-  request can be stopped. The app never approves anything in Hermes for you.
+  request can be stopped, and approval prompts can be approved or denied from the watch or settings
+  page (never approved automatically).
 - Answers are cleaned of Markdown and characters the watch fonts cannot draw, and are paged to
   the watch only as you read. The last three items can be reopened.
 - Voice memos recorded to the watch's flash, transcribed on the phone and sent to Hermes as a
