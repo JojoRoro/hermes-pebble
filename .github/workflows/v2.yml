@@ -1,18 +1,28 @@
 name: Hermes 2 watchapp
 
-# Builds the plugin-based v2 app (v2/) on every push to main and publishes each new version once
-# as a pebble2-<version> release. v1's workflow is kept as android.yml.disabled, which GitHub
-# does not run; rename it back to android.yml to build v1 again.
+# Builds the plugin-based Hermes 2 app at the repository root on every push to main and publishes
+# each new version once as a pebble2-<version> release. Legacy v1 lives in v1/ and its workflow is
+# kept as android.yml.disabled, which GitHub does not run; rename it back to android.yml to build v1.
 
 on:
   push:
     branches: [main]
     paths:
-      - "v2/**"
+      - "package.json"
+      - "wscript"
+      - "src/**"
+      - "resources/**"
+      - "test/**"
+      - "tools/**"
       - ".github/workflows/v2.yml"
   pull_request:
     paths:
-      - "v2/**"
+      - "package.json"
+      - "wscript"
+      - "src/**"
+      - "resources/**"
+      - "test/**"
+      - "tools/**"
       - ".github/workflows/v2.yml"
   workflow_dispatch:
 
@@ -33,13 +43,10 @@ jobs:
           persist-credentials: false
       - name: Read version
         id: meta
-        working-directory: v2
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Build speech engine
-        working-directory: v2
         run: npm run engine
       - name: Phone-side tests
-        working-directory: v2
         run: npm test
       - name: Install Pebble SDK
         run: |
@@ -51,15 +58,16 @@ jobs:
           "$RUNNER_TEMP/pebble-tools/bin/pebble" sdk install 4.44
           "$RUNNER_TEMP/pebble-tools/bin/pebble" sdk activate 4.44
       - name: Build
-        working-directory: v2
         run: |
           pebble build
-          cp build/v2.pbw "build/hermes-pebble-v2-${{ steps.meta.outputs.version }}.pbw"
+          pbw=$(ls build/*.pbw | head -n 1)
+          test -f "$pbw"
+          cp "$pbw" "build/hermes-pebble-v2-${{ steps.meta.outputs.version }}.pbw"
       - name: Upload PBW
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: hermes-pebble-v2
-          path: v2/build/hermes-pebble-v2-*.pbw
+          path: build/hermes-pebble-v2-*.pbw
           if-no-files-found: error
           retention-days: 30
 
@@ -89,11 +97,11 @@ jobs:
         run: |
           # Release tags are never moved: a version that is already published is left alone.
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "Release $RELEASE_TAG already exists; bump v2/package.json to publish a new one."
+            echo "Release $RELEASE_TAG already exists; bump package.json to publish a new one."
             exit 0
           fi
           gh release create "$RELEASE_TAG" dist/*.pbw \
             --target "$GITHUB_SHA" \
             --title "Hermes 2 for Pebble ${RELEASE_TAG#pebble2-}" \
-            --notes "Plugin-based watchapp for Pebble Time 2 (no Android companion). Sideload the .pbw with the Pebble app; see v2/README.md." \
+            --notes "Plugin-based watchapp for Pebble Time 2 (no Android companion). Sideload the .pbw with the Pebble app; see README.md." \
             --prerelease

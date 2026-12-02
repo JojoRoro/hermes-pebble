@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 30
     defaults:
       run:
-        working-directory: android
+        working-directory: v1/android
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -56,7 +56,7 @@ jobs:
       - name: Verify release signature
         run: |
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk > "$RUNNER_TEMP/apk-signature.txt"
-          expected=$(tr -d '[:space:]' < ../.github/android-signing-cert.sha256)
+          expected=$(tr -d '[:space:]' < ../../.github/android-signing-cert.sha256)
           actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/apk-signature.txt")
           test "$actual" = "$expected" || { echo "Unexpected APK signing certificate" >&2; exit 1; }
 
@@ -68,7 +68,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: hermes-pt2-android-release
-          path: android/app/build/outputs/apk/release/app-release.apk
+          path: v1/android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -89,15 +89,17 @@ jobs:
           "$RUNNER_TEMP/pebble-tools/bin/pebble" sdk install 4.33.1
           "$RUNNER_TEMP/pebble-tools/bin/pebble" sdk activate 4.33.1
       - name: Build and verify companion metadata
+        working-directory: v1
         run: |
           pebble build
           python3 tools/check_local.py
-          python3 tools/finalize_pbw.py --package package.json --input build/hermes-pebble.pbw --output build/hermes-pebble-store.pbw
+          pbw=$(ls build/*.pbw | head -n 1)
+          python3 tools/finalize_pbw.py --package package.json --input "$pbw" --output build/hermes-pebble-store.pbw
       - name: Upload store PBW
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: hermes-pebble-store
-          path: build/hermes-pebble-store.pbw
+          path: v1/build/hermes-pebble-store.pbw
           if-no-files-found: error
           retention-days: 14
 
