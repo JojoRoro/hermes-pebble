@@ -310,7 +310,7 @@ function onApprove(m) {
 }
 
 function onRecent(m) {
-  var limit = m.a > 0 ? m.a : 3;
+  var limit = m.a > 0 ? m.a : 8;
   rpc('recent', { n: limit }).then(function (result) { return result.items || []; }, function () { return []; })
     .then(function (items) {
       var rows = outbox().map(function (e) {
@@ -329,6 +329,39 @@ function onRecent(m) {
         });
       });
     });
+}
+
+function onConvs(m) {
+  var limit = m.a > 0 ? m.a : 8;
+  rpc('conversations', { n: limit }).then(function (result) { return result.convs || []; }, function () { return []; })
+    .then(function (convs) {
+      var rows = convs.slice(0, limit);
+      if (!rows.length) {
+        send(P.CONV, { a: -1, b: 0 });
+        return;
+      }
+      rows.forEach(function (conv, index) {
+        var age = Math.max(0, Math.floor((Date.now() - (conv.lastAt || Date.now())) / 1000));
+        var turns = Math.min(Math.max(conv.turns || 1, 1), 127);
+        send(P.CONV, {
+          a: index,
+          b: rows.length,
+          rid: conv.gen,
+          c: (Math.min(age, 0x7fffff) << 8) | (turns << 1) | (conv.active ? 1 : 0),
+          txt: lib.clipBytes(conv.title || conv.lastQ || '', 68),
+          txt2: lib.clipBytes(conv.lastQ || conv.title || '', 110),
+        });
+      });
+    });
+}
+
+function onResume(m) {
+  rpc('resumeConversation', { gen: m.a || 0, rid: m.rid || 0 }).then(function (result) {
+    if (status && result && result.conv) status.conv = result.conv;
+    sendState();
+  }, function () {
+    sendState();
+  });
 }
 
 // ---- listening -----------------------------------------------------------------------------
@@ -738,6 +771,8 @@ Pebble.addEventListener('appmessage', function (e) {
     case W.STOP: onStop(m); break;
     case W.APPROVE: onApprove(m); break;
     case W.RECENT: onRecent(m); break;
+    case W.CONVS: onConvs(m); break;
+    case W.RESUME: onResume(m); break;
     case W.NEWCONV:
       rpc('newConversation').then(function (result) {
         if (status) status.conv = result.conv;

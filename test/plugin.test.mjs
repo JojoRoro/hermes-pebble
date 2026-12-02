@@ -606,3 +606,54 @@ test('each plugin start sees the state the last one left', async () => {
   clock.advance(5000);
   assert.equal((await second.rpc('poll')).items[0].state, S.ANSWERED);
 });
+
+test('past conversations are listed and can be resumed after a new session or idle timeout', async () => {
+  const p = await ready();
+  await ask(p, 1, 'plan my Tokyo trip');
+  await ask(p, 2, 'what about hotels');
+  const firstSession = p.runsFor('plan my Tokyo trip')[0].sessionId;
+
+  // Start a new conversation manually.
+  await p.rpc('newConversation');
+  await ask(p, 3, 'check my calendar');
+  const secondSession = p.runsFor('check my calendar')[0].sessionId;
+  assert.notEqual(secondSession, firstSession);
+
+  // Both conversations appear in history, active one first.
+  const listed = await p.rpc('conversations', { n: 8 });
+  assert.equal(listed.convs.length, 2);
+  assert.equal(listed.convs[0].active, true);
+  assert.equal(listed.convs[0].title, 'check my calendar');
+  assert.equal(listed.convs[1].active, false);
+  assert.equal(listed.convs[1].title, 'plan my Tokyo trip');
+  assert.equal(listed.convs[1].lastQ, 'what about hotels');
+  assert.equal(listed.convs[1].turns, 2);
+
+  // Idle timeout expires the current session, but both remain resumable.
+  p.clock.advance(5 * HOUR);
+  assert.equal((await p.rpc('status')).conv.active, false);
+  const resumed = await p.rpc('resumeConversation', { gen: listed.convs[1].gen });
+  assert.equal(resumed.ok, true);
+  assert.equal(resumed.conv.active, true);
+  assert.equal(resumed.conv.gen, listed.convs[1].gen);
+
+  // Follow-up continues the resumed Tokyo session!
+  await ask(p, 4, 'and train passes');
+  assert.equal(p.runsFor('and train passes')[0].sessionId, firstSession);
+
+  // Starting a fresh conversation afterwards allocates a new gen that does not collide.
+  const fresh = await p.rpc('newConversation');
+  assert.ok(fresh.conv.gen > listed.convs[0].gen);
+
+  // Resuming by item rid (e.g. Reply to Hermes from Recent) switches back to that item's session.
+  const byRid = await p.rpc('resumeConversation', { rid: 3 });
+  assert.equal(byRid.ok, true);
+  await ask(p, 5, 'move Tuesday meeting');
+  assert.equal(p.runsFor('move Tuesday meeting')[0].sessionId, secondSession);
+
+  // Settings page exposes conversations and can resume one.
+  const snap = await p.config({ type: 'resumeConversation', gen: listed.convs[1].gen });
+  assert.equal(snap.conv.gen, listed.convs[1].gen);
+  assert.equal(snap.convs[0].gen, listed.convs[1].gen);
+  assert.equal(snap.convs[0].active, true);
+});

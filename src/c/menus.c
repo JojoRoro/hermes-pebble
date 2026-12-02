@@ -274,7 +274,7 @@ static void settings_row(int index, ListRow *row) {
       break;
     case SET_ABOUT:
       snprintf(row->title, sizeof(row->title), "Hermes 2");
-      snprintf(row->sub, sizeof(row->sub), "Version 2.0.5");
+      snprintf(row->sub, sizeof(row->sub), "Version 2.0.6");
       break;
   }
 }
@@ -373,7 +373,7 @@ void settings_push(void) { s_settings = list_push(&s_settings_spec); }
 
 static ListScreen *s_more;
 
-enum { MORE_NEW, MORE_RECORD, MORE_MEMOS, MORE_NOTE, MORE_SETTINGS, MORE_COUNT };
+enum { MORE_NEW, MORE_CONVS, MORE_RECORD, MORE_MEMOS, MORE_NOTE, MORE_SETTINGS, MORE_COUNT };
 
 static int more_count(void) { return MORE_COUNT; }
 
@@ -385,6 +385,10 @@ static void more_row(int index, ListRow *row) {
                : "Start with a clean context");
       row->has_accent = g_prefs.next_new_conv;
       row->accent = C_GOLD;
+      break;
+    case MORE_CONVS:
+      snprintf(row->title, sizeof(row->title), "Conversations");
+      snprintf(row->sub, sizeof(row->sub), "Continue a past chat");
       break;
     case MORE_RECORD:
       snprintf(row->title, sizeof(row->title), "Record memo");
@@ -414,6 +418,7 @@ static void more_select(int index) {
       home_refresh();
       window_stack_pop(true);
       break;
+    case MORE_CONVS: convs_push(); break;
     case MORE_RECORD: memo_record_push(); break;
     case MORE_MEMOS: memos_push(); break;
     case MORE_NOTE: note_push(); break;

@@ -385,3 +385,41 @@ test('a failed AppMessage is retried', async () => {
   await pk.run(2000);
   assert.deepEqual(pk.of(P.PONG), [{ op: P.PONG, a: 1 }]);
 });
+
+test('conversations list and resume over AppMessage', async () => {
+  const pk = await bridge();
+  pk.clear();
+  await pk.watch(W.CONVS, { a: 8 });
+  assert.deepEqual(pk.of(P.CONV), [{ op: P.CONV, a: -1, b: 0 }]);
+
+  await pk.watch(W.ASK, { rid: 10, txt: 'first topic', a: 0 });
+  await pk.run(5000);
+  await pk.watch(W.ASK, { rid: 11, txt: 'second topic', a: 1 });
+  await pk.run(5000);
+  const firstSession = pk.plugin.runsFor('first topic')[0].sessionId;
+  const secondSession = pk.plugin.runsFor('second topic')[0].sessionId;
+  assert.notEqual(firstSession, secondSession);
+
+  pk.clear();
+  await pk.watch(W.CONVS, { a: 8 });
+  const convs = pk.of(P.CONV);
+  assert.equal(convs.length, 2);
+  assert.equal(convs[0].txt, 'second topic');
+  assert.equal(convs[0].c & 1, 1, 'newest is active');
+  assert.equal(convs[1].txt, 'first topic');
+  assert.equal(convs[1].c & 1, 0, 'older is inactive');
+
+  // Resume the older conversation by gen, then ask a follow-up.
+  pk.clear();
+  await pk.watch(W.RESUME, { a: convs[1].rid });
+  assert.equal(pk.of(P.STATE).at(-1).a & PF.CONV_ACTIVE, PF.CONV_ACTIVE);
+  await pk.watch(W.ASK, { rid: 12, txt: 'back to first', a: 0 });
+  await pk.run(5000);
+  assert.equal(pk.plugin.runsFor('back to first')[0].sessionId, firstSession);
+
+  // Resume the second conversation by item rid (as Reply to Hermes does from Recent).
+  await pk.watch(W.RESUME, { rid: 11, a: 0 });
+  await pk.watch(W.ASK, { rid: 13, txt: 'back to second', a: 0 });
+  await pk.run(5000);
+  assert.equal(pk.plugin.runsFor('back to second')[0].sessionId, secondSession);
+});

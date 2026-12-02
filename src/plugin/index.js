@@ -11,11 +11,13 @@
 
   var CFG_KEY = 'hp2.cfg';
   var CONV_KEY = 'hp2.conv';
+  var CONVS_KEY = 'hp2.convs';
   var ITEMS_KEY = 'hp2.items';
   var KEY_API = 'apiKey';
   var KEY_EXTRA = 'extraValue';
 
-  var MAX_ITEMS = 12;          // kept on the phone; the watch lists the newest three
+  var MAX_ITEMS = 12;          // kept on the phone; the watch lists the newest eight
+  var MAX_CONVS = 12;          // recent conversations kept so any of them can be resumed
   var MAX_ANSWER = 24000;      // characters of one answer kept for the watch
   var MAX_QUESTION = 2000;
 
@@ -91,8 +93,90 @@
 
   function loadConv() { return readJson(CONV_KEY, { gen: 1, sessionId: '', lastAt: 0, turns: 0 }); }
 
+  function loadConvs() {
+    var stored = readJson(CONVS_KEY, null);
+    if (Array.isArray(stored)) return stored;
+    // First read after upgrading: reconstruct past conversations from existing items.
+    var byGen = {};
+    var items = loadItems().slice().sort(function (x, y) { return x.createdAt - y.createdAt; });
+    items.forEach(function (item) {
+      if (!item.gen) return;
+      var c = byGen[item.gen];
+      if (!c) {
+        c = {
+          gen: item.gen, sessionId: item.sessionId || '',
+          title: String(item.q || '').slice(0, 120),
+          lastQ: String(item.q || '').slice(0, 120),
+          lastRid: item.rid || 0, lastAt: item.createdAt || 0, turns: 0,
+        };
+        byGen[item.gen] = c;
+      }
+      if (item.sessionId) c.sessionId = item.sessionId;
+      if (item.q) {
+        if (!c.title) c.title = String(item.q).slice(0, 120);
+        c.lastQ = String(item.q).slice(0, 120);
+      }
+      if (item.rid) c.lastRid = item.rid;
+      if (item.createdAt > c.lastAt) c.lastAt = item.createdAt;
+      c.turns++;
+    });
+    var conv = loadConv();
+    if ((conv.turns || 0) > 0 && byGen[conv.gen] && conv.sessionId && !byGen[conv.gen].sessionId) {
+      byGen[conv.gen].sessionId = conv.sessionId;
+    }
+    var list = Object.keys(byGen).map(function (k) { return byGen[k]; });
+    list.sort(function (x, y) { return y.lastAt - x.lastAt; });
+    return list.slice(0, MAX_CONVS);
+  }
+
+  function saveConvs(convs) {
+    convs.sort(function (x, y) { return y.lastAt - x.lastAt; });
+    writeJson(CONVS_KEY, convs.slice(0, MAX_CONVS));
+  }
+
+  function recordConv(conv, item) {
+    if (!conv || !conv.gen) return;
+    if (!(conv.turns > 0 || conv.sessionId || item)) return;
+    var convs = loadConvs();
+    var entry = convs.filter(function (c) { return c.gen === conv.gen; })[0];
+    if (!entry) {
+      entry = {
+        gen: conv.gen, sessionId: conv.sessionId || '',
+        title: '', lastQ: '', lastRid: 0, lastAt: conv.lastAt || Date.now(), turns: conv.turns || 0,
+      };
+      convs.push(entry);
+    }
+    if (conv.sessionId) entry.sessionId = conv.sessionId;
+    if ((conv.turns || 0) > entry.turns) entry.turns = conv.turns;
+    if ((conv.lastAt || 0) > entry.lastAt) entry.lastAt = conv.lastAt;
+    if (item) {
+      var q = String(item.q || '').slice(0, 120);
+      if (q) {
+        if (!entry.title) entry.title = q;
+        entry.lastQ = q;
+      }
+      if (item.rid) entry.lastRid = item.rid;
+      if (item.sessionId) entry.sessionId = item.sessionId;
+      if ((item.createdAt || 0) > entry.lastAt) entry.lastAt = item.createdAt;
+    }
+    saveConvs(convs);
+  }
+
+  function dropConv(gen) {
+    var convs = loadConvs().filter(function (c) { return c.gen !== gen; });
+    saveConvs(convs);
+  }
+
+  function nextGen(conv) {
+    var max = (conv && conv.gen) || 0;
+    loadConvs().forEach(function (c) { if (c.gen > max) max = c.gen; });
+    loadItems().forEach(function (i) { if (i.gen > max) max = i.gen; });
+    return max + 1;
+  }
+
   function freshConv(conv) {
-    return { gen: (conv.gen || 0) + 1, sessionId: '', lastAt: 0, turns: 0 };
+    if (conv && (conv.turns || 0) > 0) recordConv(conv);
+    return { gen: nextGen(conv), sessionId: '', lastAt: 0, turns: 0 };
   }
 
   // ---- text for a watch --------------------------------------------------------------------
@@ -329,9 +413,15 @@
     } else if (reply.status === 409) {
       touch(item, S.UNKNOWN, errorText(reply) || 'Hermes saw this request differently before');
     } else if (reply.status === 404 && body.session_id) {
-      // The conversation is gone on the server: carry on in a new one.
-      writeJson(CONV_KEY, freshConv(conv));
-      item.gen = loadConv().gen;
+      // The conversation is gone on the server: drop it from history and carry on in a new one.
+      dropConv(conv.gen);
+      var next = freshConv({ gen: conv.gen, sessionId: '', lastAt: 0, turns: 0 });
+      writeJson(CONV_KEY, next);
+      item.gen = next.gen;
+      next.lastAt = Date.now();
+      next.turns = 1;
+      writeJson(CONV_KEY, next);
+      recordConv(next, item);
       touch(item, S.QUEUED, 'Started a new conversation');
     } else {
       touch(item, S.FAILED, errorText(reply) || ('Hermes answered HTTP ' + reply.status));
@@ -346,6 +436,7 @@
       conv.sessionId = run.session_id;
       writeJson(CONV_KEY, conv);
     }
+    recordConv({ gen: item.gen, sessionId: run.session_id, lastAt: item.createdAt || Date.now(), turns: item.gen === conv.gen ? conv.turns : 1 }, item);
   }
 
   async function refreshRun(cfg, item) {
@@ -377,7 +468,11 @@
         item.answer = watchText(outputText(run)).slice(0, MAX_ANSWER) || '(Hermes finished without a reply.)';
         touch(item, S.ANSWERED);
         var conv = loadConv();
-        if (item.gen === conv.gen) { conv.lastAt = Date.now(); writeJson(CONV_KEY, conv); }
+        if (item.gen === conv.gen) {
+          conv.lastAt = Date.now();
+          writeJson(CONV_KEY, conv);
+          recordConv(conv);
+        }
       } else if (status === 'failed' || status === 'interrupted') {
         touch(item, S.FAILED, runError(run) || (status === 'interrupted' ? 'Hermes was interrupted' : 'Hermes could not finish'));
       } else if (status === 'cancelled') {
@@ -411,7 +506,8 @@
 
   function applyIdle(cfg, conv) {
     var idleMs = (Number(cfg.idleHours) || 0) * 3600000;
-    if (idleMs > 0 && conv.lastAt && Date.now() - conv.lastAt > idleMs) return freshConv(conv);
+    var recent = Math.max(conv.lastAt || 0, conv.resumedAt || 0);
+    if (idleMs > 0 && recent && Date.now() - recent > idleMs) return freshConv(conv);
     return conv;
   }
 
@@ -420,6 +516,7 @@
     var conv = applyIdle(cfg, loadConv());
     if (params.newConv) conv = freshConv(conv);
     conv.lastAt = Date.now();
+    conv.resumedAt = 0;
     conv.turns = (conv.turns || 0) + 1;
     writeJson(CONV_KEY, conv);
     var now = Date.now();
@@ -436,7 +533,79 @@
       updatedAt: now,
     };
     items.push(item);
+    recordConv(conv, item);
     return item;
+  }
+
+  function listConversations(cfg, limit) {
+    var current = convStatus(cfg);
+    var activeGen = current.active ? current.gen : 0;
+    var list = loadConvs().filter(function (c) { return (c.turns || 0) > 0; });
+    list.sort(function (x, y) {
+      if (x.gen === activeGen) return -1;
+      if (y.gen === activeGen) return 1;
+      return (y.lastAt || 0) - (x.lastAt || 0);
+    });
+    return list.slice(0, limit || MAX_CONVS).map(function (c) {
+      return {
+        gen: c.gen,
+        sessionId: c.sessionId || '',
+        title: c.title || c.lastQ || '',
+        lastQ: c.lastQ || c.title || '',
+        lastRid: c.lastRid || 0,
+        turns: c.turns || 1,
+        lastAt: c.lastAt || 0,
+        active: c.gen === activeGen,
+      };
+    });
+  }
+
+  function resumeConv(cfg, p) {
+    var targetGen = Number((p && p.gen) || 0);
+    var targetRid = Number((p && p.rid) || 0);
+    var convs = loadConvs();
+    var target = null;
+    if (targetGen) {
+      target = convs.filter(function (c) { return c.gen === targetGen; })[0] || null;
+    }
+    if (!target && targetRid) {
+      var item = loadItems().filter(function (i) { return i.rid === targetRid; })[0];
+      if (item && item.gen) {
+        target = convs.filter(function (c) { return c.gen === item.gen; })[0] || {
+          gen: item.gen,
+          sessionId: item.sessionId || '',
+          title: String(item.q || '').slice(0, 120),
+          lastQ: String(item.q || '').slice(0, 120),
+          lastRid: item.rid || 0,
+          lastAt: item.createdAt || Date.now(),
+          turns: 1,
+        };
+      }
+    }
+    if (!target) return { ok: false, conv: convStatus(cfg) };
+    var prev = loadConv();
+    if (prev.gen !== target.gen && (prev.turns || 0) > 0) recordConv(prev);
+    var next = {
+      gen: target.gen,
+      sessionId: target.sessionId || '',
+      lastAt: target.lastAt || Date.now(),
+      resumedAt: Date.now(),
+      turns: target.turns || 1,
+    };
+    writeJson(CONV_KEY, next);
+    recordConv(next);
+    return {
+      ok: true,
+      conv: convStatus(cfg),
+      resumed: {
+        gen: target.gen,
+        title: target.title || target.lastQ || '',
+        lastQ: target.lastQ || target.title || '',
+        lastRid: target.lastRid || 0,
+        lastAt: target.lastAt || 0,
+        turns: target.turns || 1,
+      },
+    };
   }
 
   // ---- watch_rpc ---------------------------------------------------------------------------
@@ -566,6 +735,15 @@
       return { conv: convStatus(loadCfg()) };
     },
 
+    conversations: function (p) {
+      var cfg = loadCfg();
+      return { convs: listConversations(cfg, (p && p.n) || MAX_CONVS), conv: convStatus(cfg) };
+    },
+
+    resumeConversation: function (p) {
+      return resumeConv(loadCfg(), p || {});
+    },
+
     /** The one preference the watch can change itself: where speech is transcribed. */
     setSpeech: function (p) {
       var cfg = loadCfg();
@@ -614,6 +792,7 @@
       hasKey: !!(await Pebble.secureStorage.getItem(KEY_API)),
       hasExtra: !!(await Pebble.secureStorage.getItem(KEY_EXTRA)),
       conv: convStatus(cfg),
+      convs: listConversations(cfg, MAX_CONVS),
       items: items.map(function (i) {
         var s = summary(i);
         s.preview = (i.answer || '').slice(0, 280);
@@ -661,9 +840,20 @@
       return settingsSnapshot();
     },
 
+    resumeConversation: function (m) {
+      resumeConv(loadCfg(), { gen: Number(m.gen || 0), rid: Number(m.rid || 0) });
+      return settingsSnapshot();
+    },
+
     /** Finished items only: anything still in flight stays so its answer is not lost. */
     clearHistory: function () {
-      saveItems(loadItems().filter(function (i) { return !TERMINAL[i.state]; }));
+      var kept = loadItems().filter(function (i) { return !TERMINAL[i.state]; });
+      saveItems(kept);
+      var active = convStatus(loadCfg());
+      var keepGens = {};
+      if (active.active) keepGens[active.gen] = true;
+      kept.forEach(function (i) { if (i.gen) keepGens[i.gen] = true; });
+      saveConvs(loadConvs().filter(function (c) { return !!keepGens[c.gen]; }));
       return settingsSnapshot();
     },
 

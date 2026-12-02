@@ -284,6 +284,11 @@ static void act_refresh(void) {
 
 static void act_reply(void) {
   g_prefs.next_new_conv = false;
+  if (s_rid) {
+    comm_send(W_RESUME, s_rid, 0, 0, 0, NULL, NULL, 0);
+    g_phone.flags |= PF_CONV_ACTIVE;
+    if (s_question[0]) last_question_resume(s_question, s_opened);
+  }
   ask_start();
 }
 
@@ -472,7 +477,7 @@ void thread_on_msg(const Msg *m) {
 
 // ---- recent --------------------------------------------------------------------------------
 
-#define RECENT_MAX 3
+#define RECENT_MAX 8
 
 typedef struct {
   int32_t rid;
@@ -532,4 +537,85 @@ void recent_on_msg(const Msg *m) {
     r->question[sizeof(r->question) - 1] = 0;
   }
   list_reload(s_recent);
+}
+
+// ---- conversations -------------------------------------------------------------------------
+
+#define CONV_MAX 8
+
+typedef struct {
+  int32_t gen;
+  int32_t age;
+  uint8_t turns;
+  bool active;
+  char title[72];
+  char last_q[112];
+} ConvItem;
+
+static ListScreen *s_convs_screen;
+static ConvItem s_convs[CONV_MAX];
+static int s_convs_count;
+static bool s_convs_loaded;
+
+static int convs_count(void) { return s_convs_count; }
+
+static void convs_row(int index, ListRow *row) {
+  const ConvItem *c = &s_convs[index];
+  static char age[16];
+  ui_age(age, sizeof(age), c->age);
+  strncpy(row->title, c->title, sizeof(row->title) - 1);
+  if (c->active) {
+    snprintf(row->sub, sizeof(row->sub), "Active, %d turn%s, %s", c->turns, c->turns == 1 ? "" : "s", age);
+  } else {
+    snprintf(row->sub, sizeof(row->sub), "%d turn%s, %s", c->turns, c->turns == 1 ? "" : "s", age);
+  }
+  row->has_accent = true;
+  row->accent = c->active ? C_GOLD : C_LINE;
+}
+
+static void convs_select(int index) {
+  const ConvItem *c = &s_convs[index];
+  comm_send(W_RESUME, 0, c->gen, 0, 0, NULL, NULL, 0);
+  g_prefs.next_new_conv = false;
+  g_phone.flags |= PF_CONV_ACTIVE;
+  last_question_resume(c->last_q[0] ? c->last_q : c->title, time(NULL) - c->age);
+  home_refresh();
+  while (!home_on_top() && window_stack_get_top_window()) {
+    window_stack_pop(false);
+  }
+}
+
+static void convs_appear(void) {
+  comm_send(W_CONVS, 0, CONV_MAX, 0, 0, NULL, NULL, 0);
+}
+
+static void convs_unload(void) { s_convs_screen = NULL; }
+
+static ListSpec s_convs_spec = {
+  .heading = "CONVERSATIONS", .empty = "Asking your phone", .count = convs_count, .row = convs_row,
+  .select = convs_select, .appear = convs_appear, .unload = convs_unload,
+};
+
+void convs_push(void) {
+  s_convs_spec.empty = !comm_connected() ? "Conversations are on your phone, which is not connected."
+                       : s_convs_loaded ? "No past conversations yet." : "Asking your phone";
+  s_convs_screen = list_push(&s_convs_spec);
+}
+
+void convs_on_msg(const Msg *m) {
+  s_convs_loaded = true;
+  s_convs_count = m->b > CONV_MAX ? CONV_MAX : m->b;
+  if (m->b == 0) s_convs_spec.empty = "No past conversations yet.";
+  if (m->a >= 0 && m->a < s_convs_count) {
+    ConvItem *c = &s_convs[m->a];
+    c->gen = m->rid;
+    c->active = (m->c & 1) != 0;
+    c->turns = (uint8_t)((m->c >> 1) & 0x7f);
+    c->age = m->c >> 8;
+    strncpy(c->title, m->txt, sizeof(c->title) - 1);
+    c->title[sizeof(c->title) - 1] = 0;
+    strncpy(c->last_q, m->txt2, sizeof(c->last_q) - 1);
+    c->last_q[sizeof(c->last_q) - 1] = 0;
+  }
+  list_reload(s_convs_screen);
 }

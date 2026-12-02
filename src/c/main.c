@@ -69,6 +69,17 @@ void last_question_set(int32_t rid, const char *text) {
   persist_write_int(KEY_LAST_TIME, (int32_t)s_last_time);
 }
 
+void last_question_resume(const char *text, time_t when) {
+  s_last_rid = 0;
+  s_last_state = -1;
+  persist_write_int(KEY_LAST_RID, 0);
+  strncpy(s_last_question, text ? text : "", sizeof(s_last_question) - 1);
+  s_last_question[sizeof(s_last_question) - 1] = 0;
+  s_last_time = when > 0 ? when : time(NULL);
+  persist_write_string(KEY_LAST_TEXT, s_last_question);
+  persist_write_int(KEY_LAST_TIME, (int32_t)s_last_time);
+}
+
 const char *last_question(void) { return s_last_question; }
 time_t last_question_time(void) { return s_last_time; }
 int last_question_state(void) { return s_last_state; }
@@ -209,6 +220,9 @@ void app_dispatch(const Msg *m) {
       break;
     case P_RECENT:
       recent_on_msg(m);
+      break;
+    case P_CONV:
+      convs_on_msg(m);
       break;
     case P_MEMO_ACK:
       memo_on_msg(m);

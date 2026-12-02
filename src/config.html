@@ -308,6 +308,14 @@
     <p class="status" id="sp-status" role="status" aria-live="polite"></p>
   </section>
 
+  <!-- Conversations --------------------------------------------------------------------------->
+  <section id="conversations" aria-labelledby="h-convs">
+    <h2 id="h-convs">Conversations</h2>
+    <p class="lead">Pick any past conversation to continue it on the watch, even after a new session starts.</p>
+    <ul class="list" id="convs"></ul>
+    <p class="empty" id="convs-empty" hidden>No conversations yet. Ask a question from the watch.</p>
+  </section>
+
   <!-- Recent ---------------------------------------------------------------------------------->
   <section id="recent" aria-labelledby="h-recent">
     <div class="split"><h2 id="h-recent">Recent questions</h2><button type="button" class="link" id="reload">Refresh</button></div>
@@ -351,7 +359,7 @@
 (function () {
   'use strict';
 
-  var VERSION = '2.0.5';
+  var VERSION = '2.0.6';
   // A copy of src/pkjs/stt_catalog.json (and the runtime size from stt_engine.json): this page has
   // to work before the watch app's JavaScript has ever run. test/config.test.mjs keeps it in step.
   var RUNTIME_BYTES = 14264838;
@@ -734,7 +742,45 @@
     send('pkjs', { type: 'sttCancel' }).then(function (r) { showStt(r.stt, true); }, function (e) { say('sp-status', errorText(e), 'bad'); });
   });
 
-  // ---- recent, notes, memos --------------------------------------------------------------------
+  // ---- conversations, recent, notes, memos -----------------------------------------------------
+
+  function showConvs(convs) {
+    var list = $('convs');
+    list.textContent = '';
+    $('convs-empty').hidden = convs.length > 0;
+    convs.forEach(function (conv) {
+      var li = document.createElement('li');
+      var top = el('div', 'top');
+      var turns = conv.turns + (conv.turns === 1 ? ' turn' : ' turns');
+      top.appendChild(chip(conv.active ? 'Active' : turns, conv.active ? 'ok' : ''));
+      top.appendChild(el('span', 'when', (conv.active ? turns + ' · ' : '') + ago(conv.lastAt)));
+      li.appendChild(top);
+      li.appendChild(el('p', 'q', conv.title || conv.lastQ || '(conversation)'));
+      if (conv.lastQ && conv.lastQ !== conv.title) {
+        li.appendChild(el('p', 'a', 'Last: ' + conv.lastQ));
+      }
+      if (!conv.active) {
+        var actions = el('div', 'row');
+        actions.style.marginTop = '10px';
+        var btn = el('button', 'quiet', 'Continue');
+        btn.type = 'button';
+        btn.addEventListener('click', function () {
+          btn.disabled = true;
+          send('plugin', { type: 'resumeConversation', gen: conv.gen }).then(function (next) {
+            show(next);
+            toast('Conversation resumed');
+            if (up.pkjs) send('pkjs', { type: 'refresh' }).catch(function () {});
+          }, function (e) {
+            btn.disabled = false;
+            toast(errorText(e), true);
+          });
+        });
+        actions.appendChild(btn);
+        li.appendChild(actions);
+      }
+      list.appendChild(li);
+    });
+  }
 
   function showItems(items) {
     var list = $('items');
@@ -990,6 +1036,7 @@
     if (!sttLive && snap.stt) stt = snap.stt;
     showStt(null);
 
+    showConvs(snap.convs || []);
     showItems(snap.items || []);
     showNotes(snap.notes || []);
     showMemos(snap.memos || []);

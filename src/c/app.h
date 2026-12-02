@@ -22,6 +22,8 @@ enum {
   W_MODEL = 13,      // a=MODEL_*
   W_PING = 14,       // a=nonce
   W_APPROVE = 15,    // rid, a=APPROVE_*
+  W_CONVS = 16,      // a=limit
+  W_RESUME = 17,     // a=gen (or rid=item rid when a==0)
 };
 
 // phone -> watch
@@ -40,6 +42,7 @@ enum {
   P_PONG = 75,       // a=nonce
   P_TOAST = 76,      // txt
   P_DONE = 77,       // rid: an answer just arrived
+  P_CONV = 78,       // a=index, b=count, rid=gen, c=(age<<8)|(turns<<1)|active, txt=title, txt2=last_q
 };
 
 #define ASK_NEW_CONV 1
@@ -118,6 +121,7 @@ void prefs_save(void);
 
 // The last question asked from this watch, for the home screen.
 void last_question_set(int32_t rid, const char *text);
+void last_question_resume(const char *text, time_t when);
 const char *last_question(void);
 time_t last_question_time(void);
 // Where the last question stands, as the phone last said; -1 when not heard since launch.
@@ -159,6 +163,9 @@ void thread_on_msg(const Msg *m);
 
 void recent_push(void);
 void recent_on_msg(const Msg *m);
+
+void convs_push(void);
+void convs_on_msg(const Msg *m);
 
 void more_push(void);
 void settings_push(void);
