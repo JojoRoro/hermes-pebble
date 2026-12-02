@@ -318,8 +318,8 @@ static void ink_try_send(void) {
   if (!s_ink_saved || s_ink_corrupt || !connection_service_peek_pebble_app_connection()) return;
   uint16_t count = s_ink_length - s_ink_offset;
   if (count > HERMES_CHUNK_PAYLOAD_SIZE) count = HERMES_CHUNK_PAYLOAD_SIZE;
-  outbound_start(HERMES_KIND_INK_BLOCK, HERMES_KIND_INK_RECEIPT, next_transfer_id(), s_ink_capture,
-      s_ink_checksum, 0, s_ink_offset, s_ink_length, 0, 0, HERMES_ITEM_KIND_NONE, 0, 0, 0,
+  outbound_start(HERMES_KIND_INK_BLOCK, HERMES_KIND_INK_RECEIPT, 0u, s_ink_capture,
+      s_ink_checksum, 0, s_ink_offset, s_ink_length, 0, HERMES_ITEM_KIND_NONE, 0, 0, 0,
       s_ink + s_ink_offset, count);
 }
 

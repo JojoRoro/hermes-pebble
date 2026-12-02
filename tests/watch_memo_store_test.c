@@ -47,6 +47,7 @@ static void *const memo_screen_entry_points[] = { (void *)memo_subtitle, (void *
 static struct { uint32_t key; uint16_t length; uint8_t data[256]; bool used; } map[MAP_SIZE];
 static uint32_t map_writes, map_deletes, map_tombstones;
 static int map_fail_after = -1;
+static bool map_fail_index;
 static int find(uint32_t key) {
   for (int i = 0; i < MAP_SIZE; i++) if (map[i].used && map[i].key == key) return i;
   return -1;
@@ -61,7 +62,7 @@ int persist_read_data(uint32_t key, void *buffer, size_t size) {
 }
 int persist_write_data(uint32_t key, const void *data, size_t size) {
   assert(size > 0u && size <= 256u); // PERSIST_DATA_MAX_LENGTH: the firmware truncates anything longer.
-  if (map_fail_after == 0) return -1;
+  if (map_fail_after == 0 || (map_fail_index && key == WM_KEY_INDEX)) return -1;
   if (map_fail_after > 0) map_fail_after--;
   map_writes++;
   int at = find(key);
@@ -507,14 +508,78 @@ int main(void) {
   run_deletes(5000);
   assert(s_wm->entries[slot].capture == 0u);
   // Storage refusing a write keeps what was saved, with a checksum that matches it.
+  // While the index is dirty, new recordings are refused until the timer commits the index.
   map_fail_after = 20;
   record(1000u);
   assert(s_wm->rec_slot < 0 && !mic_active);
+  assert(s_wm->index_dirty && persist_exists(WM_KEY_ACTIVE));
   e = newest(&slot);
-  assert(e->length == 19u * WM_CHUNK && strstr(draw(), "refused")); // The marker took one write.
+  assert(e->length == 19u * WM_CHUNK && strstr(draw(), "index unavailable")); // The marker took one write.
+  s_wm->selected = 0u;
+  wm_select(NULL, NULL);
+  assert(s_wm->rec_slot < 0 && !mic_active && persist_exists(WM_KEY_ACTIVE));
   map_fail_after = -1;
+  assert(fire(wm_work_tick)); // Timer retry commits the dirty index and clears WM_KEY_ACTIVE.
+  assert(!s_wm->index_dirty && !persist_exists(WM_KEY_ACTIVE));
   for (uint32_t at = 0u; at < e->length; at += WM_CHUNK) assert(persist_read_data(wm_key(slot, at / WM_CHUNK), stored + at, WM_CHUNK) == WM_CHUNK);
   assert(memo_crc32(stored, e->length) == e->crc);
+
+  // If flash is completely full so both index and journal overwrite fail, WM_KEY_ACTIVE from start
+  // stays on flash so next boot cleans up the uncommitted audio chunks instead of leaking them.
+  uint32_t chunks_before_uncommitted = audio_chunks();
+  map_fail_after = 11; // 1 for WM_KEY_ACTIVE + 10 audio chunks, then index + journal writes fail.
+  record(1000u);
+  assert(s_wm->rec_slot < 0 && s_wm->index_dirty && persist_exists(WM_KEY_ACTIVE));
+  assert(audio_chunks() == chunks_before_uncommitted + 10u);
+  wm_shutdown(); // Flush attempt still fails while map_fail_after == 0, keeping WM_KEY_ACTIVE.
+  assert(persist_exists(WM_KEY_ACTIVE));
+  boot();
+  assert(s_wm->index_dirty && persist_exists(WM_KEY_ACTIVE));
+  map_fail_after = -1;
+  run_deletes(5000);
+  assert(!s_wm->index_dirty && !persist_exists(WM_KEY_ACTIVE));
+  assert(audio_chunks() == chunks_before_uncommitted);
+
+  // Delete when the initial index write fails: the first freed chunk commits the dirty index so
+  // a restart mid-delete still finishes deleting instead of reviving a half-deleted memo.
+  connected = false;
+  record(100u);
+  wm_select(NULL, NULL);
+  e = newest(&slot);
+  uint32_t del_chunks_before = audio_chunks();
+  uint32_t del_slot_chunks = wm_chunks(e->length);
+  open_newest();
+  map_fail_after = 0;
+  wm_down(NULL, NULL);
+  wm_down(NULL, NULL);
+  assert((s_wm->entries[slot].flags & WM_FLAG_DELETING) && s_wm->index_dirty);
+  map_fail_after = -1;
+  assert(fire(wm_work_tick) && !s_wm->index_dirty);
+  wm_shutdown();
+  boot();
+  assert(s_wm->entries[slot].capture != 0u && (s_wm->entries[slot].flags & WM_FLAG_DELETING));
+  run_deletes(5000);
+  assert(audio_chunks() == del_chunks_before - del_slot_chunks && s_wm->entries[slot].capture == 0u);
+
+  // Receipt when the index write fails: timer retry commits WM_FLAG_ON_PHONE so restart keeps it.
+  connected = true;
+  phone_reset();
+  wm_connection();
+  assert(in_flight && s_wm->send_slot >= 0);
+  uint8_t rcpt_slot = (uint8_t)s_wm->send_slot;
+  uint32_t rcpt_cap = s_wm->entries[rcpt_slot].capture;
+  uint32_t rcpt_crc = s_wm->entries[rcpt_slot].crc;
+  uint32_t rcpt_len = s_wm->entries[rcpt_slot].length;
+  send_all();
+  map_fail_after = 0;
+  phone_receipt(rcpt_cap, rcpt_crc, rcpt_len, true);
+  assert((s_wm->entries[rcpt_slot].flags & WM_FLAG_ON_PHONE) && s_wm->index_dirty);
+  map_fail_after = -1;
+  assert(fire(wm_work_tick) && !s_wm->index_dirty);
+  wm_shutdown();
+  boot();
+  assert(s_wm->entries[rcpt_slot].capture == rcpt_cap && (s_wm->entries[rcpt_slot].flags & WM_FLAG_ON_PHONE));
+  connected = false;
   // A full store stops recording with a buzz, and then refuses to start.
   s_wm->capacity = wm_used() + 2u * MEMO_BYTES_PER_SECOND;
   record(1000u);
@@ -535,6 +600,22 @@ int main(void) {
   assert(!mic_active);
   boot();
   assert(wm_order(count_order) == before_count + 2u);
+
+  // The journal survives a failed index commit and repeated startup failures.
+  record(100u);
+  map_fail_index = true;
+  wm_select(NULL, NULL);
+  WmEntry journaled = *newest(&slot);
+  assert(persist_exists(WM_KEY_ACTIVE));
+  wm_shutdown();
+  boot();
+  assert(persist_exists(WM_KEY_ACTIVE));
+  assert(memcmp(&s_wm->entries[slot], &journaled, sizeof(journaled)) == 0);
+  map_fail_index = false;
+  wm_shutdown();
+  boot();
+  assert(!persist_exists(WM_KEY_ACTIVE));
+  assert(memcmp(&s_wm->entries[slot], &journaled, sizeof(journaled)) == 0);
 
   // A crash mid-recording leaves values and the marker: they are removed, not listed.
   uint8_t free_slot = 0u;

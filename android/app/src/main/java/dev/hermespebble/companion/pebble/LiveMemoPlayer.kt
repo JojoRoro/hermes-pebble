@@ -37,13 +37,20 @@ class LiveMemoPlayer(
             current?.let { finish(it) }
             return
         }
-        val active = current ?: (if (part.offset == 0L && enabled()) start(key) else null) ?: return
+        val active = current ?: (if (part.offset == 0L && isEnabled()) start(key) else null) ?: return
         synchronized(lock) {
             if (session !== active) return
             active.lastData = SystemClock.elapsedRealtime()
             write(active, active.stream.feed(part.offset, part.payload))
         }
     }
+
+    private suspend fun isEnabled(): Boolean = resolveLiveMemoPlaybackEnabled(
+        readEnabled = enabled,
+        onError = { error ->
+            DiagnosticLog.record("Memo", "Live playback preference unavailable: ${error.javaClass.simpleName}")
+        },
+    )
 
     private fun start(key: String): Session? = synchronized(lock) {
         session?.let { stopNow(it) }

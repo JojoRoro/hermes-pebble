@@ -220,6 +220,7 @@ static bool s_exiting;
 static bool s_touch_navigation_enabled = true;
 static bool s_stay_on_menu;
 static uint32_t s_phone_probe_id;
+static bool s_handshake_deferred;
 static uint32_t s_follow_capture_id;
 static uint32_t s_visible_generation;
 static uint32_t s_auto_result_capture_id;
@@ -243,6 +244,7 @@ static uint8_t s_visible_flags;
 static uint8_t s_visible_item_kind;
 static uint8_t s_result_more;
 static uint8_t s_recent_count;
+static uint32_t s_recent_next;
 static uint16_t s_scroll_offset;
 static uint16_t s_result_scroll_offset;
 static uint16_t s_scroll_content_height;
@@ -387,7 +389,12 @@ static void pending_make_chunk_plan(const uint8_t *data, uint16_t length, uint8_
 static bool utf8_valid(const uint8_t *data, uint16_t length);
 static bool is_utf8_continuation(uint8_t value);
 
-static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfer_id, uint32_t capture_id, uint32_t generation, uint32_t item_id, uint32_t page_offset, uint32_t total_bytes, uint8_t status, uint8_t error_code, uint8_t item_kind, uint8_t item_state, uint8_t page_count, uint8_t flags, const uint8_t *payload, uint16_t length);
+static bool outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfer_id, uint32_t capture_id, uint32_t generation, uint32_t item_id, uint32_t page_offset, uint32_t total_bytes, uint8_t status, uint8_t item_kind, uint8_t item_state, uint8_t page_count, uint8_t flags, const uint8_t *payload, uint16_t length);
+static bool outbound_start_simple(uint8_t kind, uint8_t expected_kind);
+static uint8_t outbound_preempt_background(bool yield_handshake);
+static bool outbound_check_foreground(bool yield_handshake, uint8_t *yielded_out, const char **error_message);
+static void outbound_yield_background(bool yield_handshake);
+static bool foreground_claim(bool yield_handshake, const char *note);
 static void outbound_finish(void);
 static void outbound_failed(uint32_t error_code, const char *text);
 static void outbound_send_current_chunk(void);
@@ -417,7 +424,7 @@ static void start_dictation(uint8_t mode);
 static void stop_dictation(void);
 static void dictation_callback(DictationSession *session, DictationSessionStatus status, char *transcript, void *context);
 static void start_handshake(void);
-static void start_fetch_recent(void);
+static void start_fetch_recent(uint32_t offset);
 static void start_fetch_result(uint32_t capture_id, uint32_t offset);
 static void start_new_conversation(void);
 static void start_stop_request(uint32_t capture_id);
@@ -463,10 +470,9 @@ static bool audio_dictation_active(void) { return s_dictation_session != NULL ||
 static bool audio_send_status(uint32_t session, uint32_t total, uint32_t checksum,
                               uint32_t received, uint8_t status) {
   if (s_exiting || !s_app_message_open || s_outbound.active) return false;
-  outbound_start(HERMES_KIND_AUDIO_STATUS, HERMES_KIND_NONE, next_transfer_id(),
-    session, checksum, 0u, received, total, status, 0u, HERMES_ITEM_KIND_NONE,
-    0u, 0u, 0u, NULL, 0u);
-  return s_outbound.active;
+  return outbound_start(HERMES_KIND_AUDIO_STATUS, HERMES_KIND_NONE, 0u,
+    session, checksum, 0u, received, total, status, HERMES_ITEM_KIND_NONE,
+    0u, 0u, 0u, NULL, 0u) && s_outbound.active;
 }
 
 static void ui_window_load(Window *window) {
@@ -1203,7 +1209,7 @@ static void ui_result_refresh(void) {
 }
 
 static void ui_show_recent(void) {
-  const char *labels[HERMES_MAX_RECENT_ITEMS];
+  const char *labels[HERMES_MAX_RECENT_ITEMS + 1u];
   uint16_t count = s_recent_count;
   uint16_t i;
   for (i = 0u; i < count; i++) {
@@ -1214,6 +1220,7 @@ static void ui_show_recent(void) {
         "Requests and notes appear here once your phone has saved them.", "SELECT: refresh");
     return;
   }
+  if (s_recent_next) labels[count++] = "Older";
   s_screen = HERMES_SCREEN_RECENT;
   build_menu("Recent", labels, count, HERMES_MENU_RECENT);
 }
@@ -1363,7 +1370,7 @@ static void menu_select(void *context, MenuLayer *menu_layer, MenuIndex *selecti
         wm_open();
         break;
       case ROW_RECENT:
-        start_fetch_recent();
+        start_fetch_recent(0u);
         break;
       case ROW_STATUS:
         s_screen = HERMES_SCREEN_STATUS;
@@ -1414,7 +1421,7 @@ static void menu_select(void *context, MenuLayer *menu_layer, MenuIndex *selecti
       s_result_offset = 0u;
       s_result_total_bytes = 0u;
       start_fetch_result(s_visible_capture_id, 0u);
-    }
+    } else if (s_recent_next) start_fetch_recent(s_recent_next);
   }
 }
 
@@ -1513,9 +1520,6 @@ static uint8_t menu_row_count(void) {
   if (s_menu_kind == HERMES_MENU_ACTIONS) {
     return s_action_count;
   }
-  if (s_menu_kind == HERMES_MENU_RECENT) {
-    return s_recent_count;
-  }
   return (uint8_t)s_menu_count;
 }
 
@@ -1526,7 +1530,7 @@ static void ui_menu_select_click(ClickRecognizerRef recognizer, void *context) {
   (void)context;
   if (s_menu_layer == NULL) {
     if (s_screen == HERMES_SCREEN_RECENT) {
-      start_fetch_recent();
+      start_fetch_recent(0u);
     }
     return;
   }
@@ -1612,6 +1616,7 @@ static bool navigation_back(void) {
   }
   s_inbound.active = false;
   s_phone_probe_id = 0u;
+  s_handshake_deferred = false;
   if (s_screen == HERMES_SCREEN_MENU) {
     s_exiting = true;
     return true;
@@ -1729,7 +1734,7 @@ static void ui_action(uint8_t action) {
       }
       break;
     case HERMES_ACTION_RECENT:
-      start_fetch_recent();
+      start_fetch_recent(0u);
       break;
     case HERMES_ACTION_MENU:
       cancel_auto_result();
@@ -2226,7 +2231,9 @@ static bool storage_load_pending(void) {
     s_discard_capture_id = decode_u32(encoded, 8u);
     return false;
   }
-  if (decode_u32(encoded, 28u) != s_counter || decode_u32(encoded, 32u) != s_install_hash) {
+  uint32_t pending_counter = decode_u32(encoded, 28u);
+  if (pending_counter > s_counter || mix_capture_id(pending_counter) != s_pending_loaded.capture_id ||
+      decode_u32(encoded, 32u) != s_install_hash) {
     s_storage_corrupt = true;
     s_discard_capture_id = s_pending_loaded.capture_id;
     return false;
@@ -2347,7 +2354,8 @@ static bool result_prefetch_due(void) {
 
 static bool timer_work_ready(void) {
   bool idle = !s_outbound.active && !s_inbound.active;
-  return (s_voice_play_pending && idle) || (s_ink_sync_requested && idle) || (s_phone_probe_id != 0u && !s_outbound.active) ||
+  return (s_voice_play_pending && idle) || (s_ink_sync_requested && idle) ||
+      ((s_phone_probe_id || s_handshake_deferred) && !s_outbound.active) ||
       (s_auto_result_capture_id != 0u && idle && s_pending.operation == HERMES_PENDING_NONE) ||
       (result_prefetch_due() && idle);
 }
@@ -2383,12 +2391,6 @@ static void timer_tick(void *context) {
   s_timer = NULL;
   if (s_exiting) return;
   now = clock_ms();
-  if (s_ink_sync_requested && !s_outbound.active && !s_inbound.active) ink_try_send();
-  if (s_phone_probe_id != 0u && !s_outbound.active) {
-    outbound_start(HERMES_KIND_HANDSHAKE, HERMES_KIND_HANDSHAKE_ACK, next_transfer_id(),
-      0u, s_generation, 0u, 0u, 0u, HERMES_STATUS_NONE, HERMES_ERROR_NONE,
-      HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, 0u, 0u, NULL, 0u);
-  }
   if (s_auto_result_capture_id != 0u && !s_outbound.active && !s_inbound.active &&
       s_pending.operation == HERMES_PENDING_NONE) {
     uint32_t capture = s_auto_result_capture_id;
@@ -2411,6 +2413,10 @@ static void timer_tick(void *context) {
     s_result_prefetch = false;
     start_result_chunk(s_visible_capture_id, s_result_next_offset);
   }
+  if ((s_phone_probe_id || s_handshake_deferred) && !s_outbound.active) {
+    outbound_start_simple(HERMES_KIND_HANDSHAKE, HERMES_KIND_HANDSHAKE_ACK);
+  }
+  if (s_ink_sync_requested && !s_outbound.active && !s_inbound.active) ink_try_send();
   if (s_inbound.active && deadline_remaining(s_inbound_deadline_ms, now) <= 0) {
     inbound_error(HERMES_ERROR_TRANSFER_BOUND, "The phone transfer timed out before all chunks arrived.");
   }
@@ -2426,12 +2432,83 @@ static void timer_tick(void *context) {
   timer_update();
 }
 
-static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfer_id, uint32_t capture_id, uint32_t generation, uint32_t item_id, uint32_t page_offset, uint32_t total_bytes, uint8_t status, uint8_t error_code, uint8_t item_kind, uint8_t item_state, uint8_t page_count, uint8_t flags, const uint8_t *payload, uint16_t length) {
+static uint8_t outbound_preempt_background(bool yield_handshake) {
+  if (!s_outbound.active) return HERMES_KIND_NONE;
+  uint8_t kind = s_outbound.kind;
+  if (kind != HERMES_KIND_INK_BLOCK && kind != HERMES_KIND_AUDIO_STATUS &&
+      kind != HERMES_KIND_FETCH_RESULT &&
+      !(yield_handshake && kind == HERMES_KIND_HANDSHAKE)) {
+    return HERMES_KIND_NONE;
+  }
+  uint32_t correlation_id = s_outbound.correlation_id;
+  uint32_t capture_id = s_outbound.capture_id;
+  s_outbound.active = false;
+  s_outbound.phase = HERMES_OUT_IDLE;
+  if (kind == HERMES_KIND_INK_BLOCK) {
+    if (!s_exiting && s_ink_saved && !s_ink_corrupt) s_ink_sync_requested = true;
+  } else if (kind == HERMES_KIND_HANDSHAKE) {
+    if (correlation_id != 0u && s_phone_probe_id == 0u) s_phone_probe_id = correlation_id;
+    s_handshake_deferred = true;
+  } else if (kind == HERMES_KIND_AUDIO_STATUS) {
+    if (s_audio_reply.session == capture_id && s_audio_reply.request == correlation_id) {
+      s_audio_reply.pending = true;
+    }
+  } else if (kind == HERMES_KIND_FETCH_RESULT) {
+    s_result_loading = false;
+    s_result_prefetch = false;
+    if (s_inbound.active && s_inbound.kind == HERMES_KIND_RESULT_PAGE) s_inbound.active = false;
+  }
+  return kind;
+}
+
+static void outbound_finish_yield(uint8_t yielded) {
+  if (yielded == HERMES_KIND_NONE) return;
+  if (yielded == HERMES_KIND_INK_BLOCK && !connection_service_peek_pebble_app_connection()) {
+    s_ink_sync_requested = false;
+  } else if (yielded == HERMES_KIND_AUDIO_STATUS && s_audio_reply.pending) {
+    audio_schedule();
+  }
+  timer_update();
+}
+
+static void outbound_yield_background(bool yield_handshake) {
+  outbound_finish_yield(outbound_preempt_background(yield_handshake));
+}
+
+static bool outbound_check_foreground(bool yield_handshake, uint8_t *yielded_out, const char **error_message) {
+  uint8_t yielded = outbound_preempt_background(yield_handshake);
+  if (yielded_out != NULL) *yielded_out = yielded;
+  if (!s_app_message_open) {
+    if (error_message != NULL) *error_message = "The Pebble phone host is unavailable.";
+    return false;
+  }
+  if (s_outbound.active) {
+    if (error_message != NULL) *error_message = "Another transfer is already in progress.";
+    return false;
+  }
+  return true;
+}
+
+static bool foreground_claim(bool yield_handshake, const char *note) {
+  uint8_t yielded = HERMES_KIND_NONE;
+  const char *error = NULL;
+  bool ok = outbound_check_foreground(yield_handshake, &yielded, &error);
+  outbound_finish_yield(yielded);
+  if (!ok) ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, note ? note : error);
+  return ok;
+}
+
+static bool outbound_start_simple(uint8_t kind, uint8_t expected_kind) {
+  return outbound_start(kind, expected_kind, 0u, 0u, s_generation, 0u, 0u, 0u,
+    HERMES_STATUS_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, 0u, 0u, NULL, 0u);
+}
+
+static bool outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfer_id, uint32_t capture_id, uint32_t generation, uint32_t item_id, uint32_t page_offset, uint32_t total_bytes, uint8_t status, uint8_t item_kind, uint8_t item_state, uint8_t page_count, uint8_t flags, const uint8_t *payload, uint16_t length) {
   uint8_t chunk_lengths[HERMES_MAX_CHUNKS];
   uint16_t chunk_offsets[HERMES_MAX_CHUNKS];
   uint8_t chunk_count;
   if (!s_app_message_open || s_outbound.active || length > HERMES_MAX_TRANSFER_BYTES || (payload == NULL && length != 0u)) {
-    return;
+    return false;
   }
   if (transfer_id == 0u) {
     transfer_id = next_transfer_id();
@@ -2445,6 +2522,7 @@ static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfe
   if (kind == HERMES_KIND_HANDSHAKE) {
     s_outbound.correlation_id = s_phone_probe_id;
     s_phone_probe_id = 0u;
+    s_handshake_deferred = false;
   } else if (kind == HERMES_KIND_AUDIO_STATUS) {
     s_outbound.correlation_id = s_audio_reply.request;
   }
@@ -2454,7 +2532,6 @@ static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfe
   s_outbound.page_offset = page_offset;
   s_outbound.total_bytes = total_bytes;
   s_outbound.status = status;
-  s_outbound.error_code = error_code;
   s_outbound.item_kind = item_kind;
   s_outbound.item_state = item_state;
   s_outbound.page_count = page_count;
@@ -2473,12 +2550,12 @@ static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfe
     s_outbound.chunk_offsets[0] = 0u;
   } else if (!utf8_valid(s_outbound.payload, length)) {
     memset(&s_outbound, 0, sizeof(s_outbound));
-    return;
+    return false;
   } else {
     pending_make_chunk_plan(s_outbound.payload, length, chunk_lengths, chunk_offsets, &chunk_count);
     if (chunk_count == 0u) {
       memset(&s_outbound, 0, sizeof(s_outbound));
-      return;
+      return false;
     }
     s_outbound.chunk_count = chunk_count;
     memcpy(s_outbound.chunk_lengths, chunk_lengths, sizeof(chunk_lengths));
@@ -2490,31 +2567,40 @@ static void outbound_start(uint8_t kind, uint8_t expected_kind, uint32_t transfe
     s_visible_status = HERMES_STATUS_STOPPING;
   }
   outbound_send_current_chunk();
+  return true;
 }
 
 static bool outbound_write_dictionary(DictionaryIterator *iter) {
   uint8_t index = s_outbound.next_chunk;
   uint16_t offset = s_outbound.chunk_offsets[index];
   uint8_t length = s_outbound.chunk_lengths[index];
-  if (dict_write_uint8(iter, HERMES_KEY_PROTOCOL_VERSION, (uint8_t)HERMES_PROTOCOL_VERSION) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_MESSAGE_KIND, s_outbound.kind) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_TRANSFER_ID, s_outbound.transfer_id) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_CAPTURE_ID, s_outbound.capture_id) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_CHUNK_INDEX, index) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_CHUNK_COUNT, s_outbound.chunk_count) != DICT_OK) return false;
-  if (dict_write_data(iter, HERMES_KEY_PAYLOAD, s_outbound.payload + offset, length) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_STATUS, s_outbound.status) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_ERROR_CODE, s_outbound.error_code) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_ITEM_ID, s_outbound.item_id) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_ITEM_STATE, s_outbound.item_state) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_ITEM_KIND, s_outbound.item_kind) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_PAGE_OFFSET, s_outbound.page_offset) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_PAGE_COUNT, s_outbound.page_count) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_TOTAL_BYTES, s_outbound.total_bytes) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_CONVERSATION_GENERATION, s_outbound.generation) != DICT_OK) return false;
-  if (dict_write_uint8(iter, HERMES_KEY_FLAGS, s_outbound.flags) != DICT_OK) return false;
-  if (dict_write_uint32(iter, HERMES_KEY_CORRELATION_ID, s_outbound.correlation_id) != DICT_OK) return false;
-  return true;
+  static const uint8_t u8_keys[] = {
+    HERMES_KEY_PROTOCOL_VERSION, HERMES_KEY_MESSAGE_KIND, HERMES_KEY_CHUNK_INDEX,
+    HERMES_KEY_CHUNK_COUNT, HERMES_KEY_STATUS, HERMES_KEY_ERROR_CODE,
+    HERMES_KEY_ITEM_STATE, HERMES_KEY_ITEM_KIND, HERMES_KEY_PAGE_COUNT, HERMES_KEY_FLAGS
+  };
+  const uint8_t u8_vals[] = {
+    (uint8_t)HERMES_PROTOCOL_VERSION, s_outbound.kind, index,
+    s_outbound.chunk_count, s_outbound.status, s_outbound.error_code,
+    s_outbound.item_state, s_outbound.item_kind, s_outbound.page_count, s_outbound.flags
+  };
+  static const uint8_t u32_keys[] = {
+    HERMES_KEY_TRANSFER_ID, HERMES_KEY_CAPTURE_ID, HERMES_KEY_ITEM_ID,
+    HERMES_KEY_PAGE_OFFSET, HERMES_KEY_TOTAL_BYTES, HERMES_KEY_CONVERSATION_GENERATION,
+    HERMES_KEY_CORRELATION_ID
+  };
+  const uint32_t u32_vals[] = {
+    s_outbound.transfer_id, s_outbound.capture_id, s_outbound.item_id,
+    s_outbound.page_offset, s_outbound.total_bytes, s_outbound.generation,
+    s_outbound.correlation_id
+  };
+  for (size_t i = 0u; i < sizeof(u8_keys); i++) {
+    if (dict_write_uint8(iter, u8_keys[i], u8_vals[i]) != DICT_OK) return false;
+  }
+  for (size_t i = 0u; i < sizeof(u32_keys); i++) {
+    if (dict_write_uint32(iter, u32_keys[i], u32_vals[i]) != DICT_OK) return false;
+  }
+  return dict_write_data(iter, HERMES_KEY_PAYLOAD, s_outbound.payload + offset, length) == DICT_OK;
 }
 
 static void outbound_send_current_chunk(void) {
@@ -2592,8 +2678,8 @@ static void outbound_failed(uint32_t error_code, const char *text) {
     ink_failed();
     return;
   }
-  if (s_screen == HERMES_SCREEN_INK || s_screen == HERMES_SCREEN_INK_ACTIONS) {
-    outbound_finish(); // A failed background handshake must not close the drawing.
+  if (s_outbound.kind == HERMES_KIND_HANDSHAKE && s_screen != HERMES_SCREEN_CONNECTING) {
+    outbound_finish(); // Keep the active screen when a background handshake fails.
     return;
   }
   if (s_outbound.kind == HERMES_KIND_FETCH_RESULT && s_visible_output[0] != '\0' &&
@@ -2758,6 +2844,7 @@ static void start_handshake(void) {
     ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "Watch messaging is unavailable. Reopen Hermes.");
     return;
   }
+  outbound_yield_background(false);
   if (s_outbound.active) {
     if (s_outbound.kind != HERMES_KIND_HANDSHAKE) {
       ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "A transfer is in progress. Back returns to the menu and keeps your saved draft.");
@@ -2773,13 +2860,11 @@ static void start_handshake(void) {
   s_handshake_ready = false;
   s_screen = HERMES_SCREEN_CONNECTING;
   ui_rebuild();
-  outbound_start(HERMES_KIND_HANDSHAKE, HERMES_KIND_HANDSHAKE_ACK, next_transfer_id(), 0u, s_generation, 0u, 0u, 0u, HERMES_STATUS_NONE, HERMES_ERROR_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, 0u, 0u, NULL, 0u);
+  outbound_start_simple(HERMES_KIND_HANDSHAKE, HERMES_KIND_HANDSHAKE_ACK);
 }
 
 static void prepare_capture(uint8_t operation) {
   uint32_t capture_id;
-  uint8_t kind;
-  uint8_t expected_kind;
   uint16_t length;
   if (operation != HERMES_PENDING_REQUEST && operation != HERMES_PENDING_NOTE) {
     return;
@@ -2814,49 +2899,24 @@ static void prepare_capture(uint8_t operation) {
   s_voice_status[0] = '\0';
   s_pending = s_pending_candidate;
   s_discard_capture_id = capture_id;
-  cancel_auto_result();
-  s_follow_capture_id = operation == HERMES_PENDING_REQUEST ? capture_id : 0u;
-  if (operation == HERMES_PENDING_REQUEST) s_reply_notify_capture_id = capture_id;
-  s_visible_generation = s_generation;
-  s_visible_capture_id = capture_id;
   s_visible_item_id = 0u;
-  s_visible_status = HERMES_STATUS_WAITING_PHONE;
-  s_visible_error = HERMES_ERROR_NONE;
   s_visible_flags = 0u;
-  s_visible_item_kind = operation == HERMES_PENDING_NOTE ? HERMES_ITEM_KIND_NOTE : HERMES_ITEM_KIND_REQUEST;
   s_result_more = 0u;
   s_visible_output[0] = '\0';
   s_result_height_valid = false;
-  memcpy(s_visible_input, s_capture_text, length + 1u);
-  if (operation == HERMES_PENDING_REQUEST) {
-    kind = HERMES_KIND_SUBMIT_REQUEST;
-    expected_kind = HERMES_KIND_DURABLE_RECEIPT;
-  } else {
-    kind = HERMES_KIND_SAVE_NOTE;
-    expected_kind = HERMES_KIND_DURABLE_RECEIPT;
-  }
-  s_screen = HERMES_SCREEN_STATUS;
-  ui_rebuild();
-  outbound_start(kind, expected_kind, s_pending_candidate.transfer_id, s_pending_candidate.capture_id, s_pending_candidate.generation, 0u, 0u, 0u, HERMES_STATUS_WAITING_PHONE, HERMES_ERROR_NONE, s_visible_item_kind, HERMES_STATUS_WAITING_PHONE, 0u, 0u, (const uint8_t *)s_pending_candidate.text, s_pending_candidate.length);
-  if (!s_outbound.active) {
-    ui_show_error(HERMES_ERROR_DURABLE_STORAGE, "The pending capture is retained, but the transfer could not be started.");
-  }
+  resume_pending_capture();
 }
 
 static void resume_pending_capture(void) {
   uint8_t kind;
-  if (s_storage_corrupt || s_pending.operation == HERMES_PENDING_NONE || s_outbound.active) {
-    if (s_outbound.active) {
-      ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "Another transfer is already in progress.");
-    }
-    return;
-  }
+  if (s_storage_corrupt || s_pending.operation == HERMES_PENDING_NONE) return;
+  cancel_auto_result();
+  if (!foreground_claim(true, "Transfer unavailable. Your draft is saved.")) return;
   if (s_pending.operation == HERMES_PENDING_REQUEST) {
     kind = HERMES_KIND_SUBMIT_REQUEST;
   } else {
     kind = HERMES_KIND_SAVE_NOTE;
   }
-  cancel_auto_result();
   s_follow_capture_id = s_pending.operation == HERMES_PENDING_REQUEST ? s_pending.capture_id : 0u;
   if (s_pending.operation == HERMES_PENDING_REQUEST) s_reply_notify_capture_id = s_pending.capture_id;
   s_visible_generation = s_pending.generation;
@@ -2867,23 +2927,17 @@ static void resume_pending_capture(void) {
   memcpy(s_visible_input, s_pending.text, s_pending.length + 1u);
   s_screen = HERMES_SCREEN_STATUS;
   ui_rebuild();
-  outbound_start(kind, HERMES_KIND_DURABLE_RECEIPT, s_pending.transfer_id, s_pending.capture_id, s_pending.generation, 0u, 0u, 0u, HERMES_STATUS_WAITING_PHONE, HERMES_ERROR_NONE, s_visible_item_kind, HERMES_STATUS_WAITING_PHONE, 0u, 0u, (const uint8_t *)s_pending.text, s_pending.length);
-  if (!s_outbound.active) {
+  if (!outbound_start(kind, HERMES_KIND_DURABLE_RECEIPT, s_pending.transfer_id, s_pending.capture_id, s_pending.generation, 0u, 0u, 0u, HERMES_STATUS_WAITING_PHONE, s_visible_item_kind, HERMES_STATUS_WAITING_PHONE, 0u, 0u, (const uint8_t *)s_pending.text, s_pending.length)) {
     ui_show_error(s_pending.operation == HERMES_PENDING_NOTE ? HERMES_ERROR_NOTE_STORAGE : HERMES_ERROR_DURABLE_STORAGE, "The pending capture is retained and can be resumed later.");
   }
 }
 
-static void start_fetch_recent(void) {
+static void start_fetch_recent(uint32_t offset) {
   cancel_auto_result();
-  if (!s_app_message_open || s_outbound.active) {
-    if (!s_app_message_open) {
-      ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "The Pebble phone host is unavailable.");
-    }
-    return;
-  }
+  if (!foreground_claim(true, NULL)) return;
   s_screen = HERMES_SCREEN_CONNECTING;
   ui_rebuild();
-  outbound_start(HERMES_KIND_FETCH_RECENT, HERMES_KIND_RECENT_PAGE, next_transfer_id(), 0u, s_generation, 0u, 0u, 0u, HERMES_STATUS_NONE, HERMES_ERROR_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, HERMES_MAX_RECENT_ITEMS, 0u, NULL, 0u);
+  outbound_start(HERMES_KIND_FETCH_RECENT, HERMES_KIND_RECENT_PAGE, 0u, 0u, s_generation, 0u, offset, 0u, HERMES_STATUS_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, HERMES_MAX_RECENT_ITEMS, 0u, NULL, 0u);
 }
 
 static void result_reset(void) {
@@ -2909,11 +2963,14 @@ static void result_reset(void) {
 // Keep a bounded text window in RAM. At its edges, the same Up/Down buttons
 // load adjacent text; history stores only byte offsets, never another answer.
 static bool result_move_window(bool forward) {
+  if (forward ? (!s_result_more || s_result_next_offset <= s_result_window_offset) : (s_result_previous_windows == NULL)) {
+    return false;
+  }
+  outbound_yield_background(true);
   if (s_outbound.active || s_inbound.active || !s_app_message_open) return false;
   uint32_t offset;
   uint32_t end = 0u;
   if (forward) {
-    if (!s_result_more || s_result_next_offset <= s_result_window_offset) return false;
     ResultWindow *previous = malloc(sizeof(ResultWindow));
     if (previous == NULL) {
       ui_show_error(HERMES_ERROR_TRANSFER_BOUND, "Could not load more text. The full answer is saved on your phone.");
@@ -2924,7 +2981,6 @@ static bool result_move_window(bool forward) {
     s_result_previous_windows = previous;
     offset = s_result_next_offset;
   } else {
-    if (s_result_previous_windows == NULL) return false;
     end = s_result_window_offset;
     ResultWindow *previous = s_result_previous_windows;
     offset = previous->offset;
@@ -2947,23 +3003,24 @@ static bool result_move_window(bool forward) {
 }
 
 static void start_result_chunk(uint32_t capture_id, uint32_t offset) {
-  if (!s_app_message_open || s_outbound.active || capture_id == 0u) {
-    if (!s_app_message_open) {
-      ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "The Pebble phone host is unavailable.");
-    }
+  if (capture_id == 0u) return;
+  if (!s_app_message_open || s_outbound.active) {
+    ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE,
+        !s_app_message_open ? "The Pebble phone host is unavailable." : "Another transfer is already in progress.");
     return;
   }
   s_result_offset = offset;
   s_result_loading = true;
   if (s_screen == HERMES_SCREEN_STATUS) ui_rebuild();
-  outbound_start(HERMES_KIND_FETCH_RESULT, HERMES_KIND_RESULT_PAGE, next_transfer_id(), capture_id, s_generation, 0u, offset, 0u, HERMES_STATUS_NONE, HERMES_ERROR_NONE, s_visible_item_kind, s_visible_status, 0u,
+  outbound_start(HERMES_KIND_FETCH_RESULT, HERMES_KIND_RESULT_PAGE, 0u, capture_id, s_generation, 0u, offset, 0u, HERMES_STATUS_NONE, s_visible_item_kind, s_visible_status, 0u,
       offset == 0u && capture_id == s_voice_capture_id && !s_voice_requested &&
       s_visible_status == HERMES_STATUS_COMPLETED ? HERMES_FLAG_VOICE_REPLY : 0u, NULL, 0u);
   if (s_outbound.active && (s_outbound.flags & HERMES_FLAG_VOICE_REPLY)) s_voice_requested = true;
 }
 
 static void start_fetch_result(uint32_t capture_id, uint32_t offset) {
-  if (!s_app_message_open || s_outbound.active || capture_id == 0u) return;
+  if (!capture_id) return;
+  if (!foreground_claim(true, NULL)) return;
   result_reset();
   s_result_window_offset = s_result_next_offset = offset;
   s_screen = HERMES_SCREEN_STATUS;
@@ -2994,40 +3051,34 @@ static bool result_append_page(uint32_t offset, uint32_t total, bool more) {
 }
 
 static void start_new_conversation(void) {
-  if (!s_app_message_open || s_outbound.active || s_pending.operation != HERMES_PENDING_NONE || s_storage_corrupt) {
-    if (s_pending.operation != HERMES_PENDING_NONE || s_storage_corrupt) {
-      s_screen = HERMES_SCREEN_RECOVERY;
-      ui_rebuild();
-    }
+  if (s_pending.operation != HERMES_PENDING_NONE || s_storage_corrupt) {
+    s_screen = HERMES_SCREEN_RECOVERY;
+    ui_rebuild();
     return;
   }
+  cancel_auto_result();
+  if (!foreground_claim(true, NULL)) return;
   s_screen = HERMES_SCREEN_CONNECTING;
   ui_rebuild();
-  outbound_start(HERMES_KIND_START_CONVERSATION, HERMES_KIND_NEW_CONVERSATION_ACK, next_transfer_id(), 0u, s_generation, 0u, 0u, 0u, HERMES_STATUS_NONE, HERMES_ERROR_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_NONE, 0u, 0u, NULL, 0u);
+  outbound_start_simple(HERMES_KIND_START_CONVERSATION, HERMES_KIND_NEW_CONVERSATION_ACK);
 }
 
 static void start_stop_request(uint32_t capture_id) {
-  if (!s_app_message_open || s_outbound.active || capture_id == 0u) {
-    if (!s_app_message_open) {
-      ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "The Pebble phone host is unavailable.");
-    }
-    return;
-  }
+  if (!capture_id) return;
+  cancel_auto_result();
+  if (!foreground_claim(true, NULL)) return;
   s_visible_capture_id = capture_id;
   s_visible_status = HERMES_STATUS_STOPPING;
   s_visible_error = HERMES_ERROR_NONE;
   s_screen = HERMES_SCREEN_STATUS;
   ui_rebuild();
-  outbound_start(HERMES_KIND_STOP_REQUEST, HERMES_KIND_STATUS_UPDATE, next_transfer_id(), capture_id, s_generation, s_visible_item_id, 0u, 0u, HERMES_STATUS_STOPPING, HERMES_ERROR_NONE, s_visible_item_kind, HERMES_STATUS_STOPPING, 0u, HERMES_FLAG_STOP_REQUESTED, NULL, 0u);
+  outbound_start(HERMES_KIND_STOP_REQUEST, HERMES_KIND_STATUS_UPDATE, 0u, capture_id, s_generation, s_visible_item_id, 0u, 0u, HERMES_STATUS_STOPPING, s_visible_item_kind, HERMES_STATUS_STOPPING, 0u, HERMES_FLAG_STOP_REQUESTED, NULL, 0u);
 }
 
 static void start_discard_capture(uint32_t capture_id) {
-  if (!s_app_message_open || s_outbound.active || capture_id == 0u) {
-    if (!s_app_message_open) {
-      ui_show_error(HERMES_ERROR_WATCH_UNAVAILABLE, "The Pebble phone host is unavailable.");
-    }
-    return;
-  }
+  if (!capture_id) return;
+  cancel_auto_result();
+  if (!foreground_claim(true, NULL)) return;
   s_discard_capture_id = capture_id;
   s_discard_transfer_id = next_transfer_id();
   s_discard_in_progress = true;
@@ -3036,40 +3087,14 @@ static void start_discard_capture(uint32_t capture_id) {
   s_visible_error = HERMES_ERROR_NONE;
   s_screen = HERMES_SCREEN_STATUS;
   ui_rebuild();
-  outbound_start(HERMES_KIND_DISCARD_CAPTURE, HERMES_KIND_CAPTURE_DISCARDED, s_discard_transfer_id, capture_id, s_generation, 0u, 0u, 0u, HERMES_STATUS_DISCARDED, HERMES_ERROR_NONE, HERMES_ITEM_KIND_NONE, HERMES_STATUS_DISCARDED, 0u, 0u, NULL, 0u);
+  outbound_start(HERMES_KIND_DISCARD_CAPTURE, HERMES_KIND_CAPTURE_DISCARDED, s_discard_transfer_id, capture_id, s_generation, 0u, 0u, 0u, HERMES_STATUS_DISCARDED, HERMES_ITEM_KIND_NONE, HERMES_STATUS_DISCARDED, 0u, 0u, NULL, 0u);
 }
 
 static bool read_u8(DictionaryIterator *iter, uint8_t key, uint8_t *value, bool required) {
-  Tuple *tuple = dict_find(iter, key);
-  if (tuple == NULL) {
-    return !required;
-  }
-  if (tuple->type == TUPLE_UINT && tuple->length == 1) {
-    *value = tuple->value->uint8;
-    return true;
-  }
-  if (tuple->type == TUPLE_UINT && tuple->length == 2) {
-    if (tuple->value->uint16 > UINT8_MAX) {
-      return false;
-    }
-    *value = (uint8_t)tuple->value->uint16;
-    return true;
-  }
-  if (tuple->type == TUPLE_UINT && tuple->length == 4) {
-    if (tuple->value->uint32 > UINT8_MAX) {
-      return false;
-    }
-    *value = (uint8_t)tuple->value->uint32;
-    return true;
-  }
-  if (tuple->type == TUPLE_INT && tuple->length == 4) {
-    if (tuple->value->int32 < 0 || tuple->value->int32 > UINT8_MAX) {
-      return false;
-    }
-    *value = (uint8_t)tuple->value->int32;
-    return true;
-  }
-  return false;
+  uint32_t wide = required ? 0u : *value;
+  if (!read_u32(iter, key, &wide, required) || wide > UINT8_MAX) return false;
+  *value = (uint8_t)wide;
+  return true;
 }
 
 static bool read_u32(DictionaryIterator *iter, uint8_t key, uint32_t *value, bool required) {
@@ -3127,6 +3152,10 @@ static void inbound_error(uint32_t code, const char *text) {
   ui_show_error(code, text);
 }
 
+static void inbound_invalid(uint32_t code) {
+  inbound_error(code, "Invalid data from the phone. Try again.");
+}
+
 static void inbox_dropped(AppMessageResult result, void *context) {
   (void)context;
   if (result != APP_MSG_OK) {
@@ -3137,76 +3166,69 @@ static void inbox_dropped(AppMessageResult result, void *context) {
 }
 
 static void inbox_received(DictionaryIterator *iter, void *context) {
-  uint8_t protocol_version;
-  uint8_t kind;
-  uint8_t chunk_index;
-  uint8_t chunk_count;
-  uint32_t transfer_id;
-  uint32_t capture_id;
-  uint32_t correlation_id;
-  uint32_t item_id;
-  uint32_t page_offset;
-  uint32_t total_bytes;
-  uint32_t generation;
-  uint8_t status;
-  uint8_t error_code;
-  uint8_t item_state;
-  uint8_t item_kind;
-  uint8_t page_count;
-  uint8_t flags;
+  uint8_t u8[10] = {0};
+  uint32_t u32[7] = {0};
+  static const uint8_t u8_keys[10] = {
+    HERMES_KEY_PROTOCOL_VERSION, HERMES_KEY_MESSAGE_KIND, HERMES_KEY_CHUNK_INDEX,
+    HERMES_KEY_CHUNK_COUNT, HERMES_KEY_STATUS, HERMES_KEY_ERROR_CODE,
+    HERMES_KEY_ITEM_STATE, HERMES_KEY_ITEM_KIND, HERMES_KEY_PAGE_COUNT, HERMES_KEY_FLAGS
+  };
+  static const uint8_t u32_keys[7] = {
+    HERMES_KEY_TRANSFER_ID, HERMES_KEY_CAPTURE_ID, HERMES_KEY_CORRELATION_ID,
+    HERMES_KEY_ITEM_ID, HERMES_KEY_PAGE_OFFSET, HERMES_KEY_TOTAL_BYTES,
+    HERMES_KEY_CONVERSATION_GENERATION
+  };
   const uint8_t *payload; // Borrow the tuple until it is copied into the bounded assembler.
   uint16_t payload_length;
-  bool first_chunk;
-  bool duplicate;
-  capture_id = 0u;
-  correlation_id = 0u;
-  item_id = 0u;
-  page_offset = 0u;
-  total_bytes = 0u;
-  generation = 0u;
-  status = HERMES_STATUS_NONE;
-  error_code = HERMES_ERROR_NONE;
-  item_state = HERMES_STATUS_NONE;
-  item_kind = HERMES_ITEM_KIND_NONE;
-  page_count = 0u;
-  flags = 0u;
   (void)context;
-  if (!read_u8(iter, HERMES_KEY_PROTOCOL_VERSION, &protocol_version, true) || !read_u8(iter, HERMES_KEY_MESSAGE_KIND, &kind, true) || !read_u32(iter, HERMES_KEY_TRANSFER_ID, &transfer_id, true) || !read_u32(iter, HERMES_KEY_CAPTURE_ID, &capture_id, false) || !read_u8(iter, HERMES_KEY_CHUNK_INDEX, &chunk_index, true) || !read_u8(iter, HERMES_KEY_CHUNK_COUNT, &chunk_count, true)) {
-    inbound_error(HERMES_ERROR_MALFORMED, "Invalid data from the phone. Try again.");
+  for (size_t i = 0u; i < 4u; i++) {
+    if (!read_u8(iter, u8_keys[i], &u8[i], true)) { inbound_invalid(HERMES_ERROR_MALFORMED); return; }
+  }
+  if (!read_u32(iter, u32_keys[0], &u32[0], true) || !read_u32(iter, u32_keys[1], &u32[1], false)) {
+    inbound_invalid(HERMES_ERROR_MALFORMED);
     return;
   }
+  uint8_t protocol_version = u8[0], kind = u8[1], chunk_index = u8[2], chunk_count = u8[3];
+  uint32_t transfer_id = u32[0], capture_id = u32[1];
   if (protocol_version != HERMES_PROTOCOL_VERSION) {
     inbound_error(HERMES_ERROR_PROTOCOL_VERSION, "The phone and watch use incompatible protocol versions. Update both apps.");
     return;
   }
   if (kind < HERMES_KIND_HANDSHAKE_ACK || kind > HERMES_KIND_MEMO_RECEIPT) {
-    inbound_error(HERMES_ERROR_UNSUPPORTED_KIND, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_UNSUPPORTED_KIND);
     return;
   }
   if (transfer_id == 0u || chunk_count == 0u || chunk_count > HERMES_MAX_CHUNKS || chunk_index >= chunk_count) {
-    inbound_error(HERMES_ERROR_TRANSFER_BOUND, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_TRANSFER_BOUND);
     return;
   }
-  if (!read_u32(iter, HERMES_KEY_CORRELATION_ID, &correlation_id, false) || !read_u32(iter, HERMES_KEY_ITEM_ID, &item_id, false) || !read_u8(iter, HERMES_KEY_STATUS, &status, false) || !read_u8(iter, HERMES_KEY_ERROR_CODE, &error_code, false) || !read_u8(iter, HERMES_KEY_ITEM_STATE, &item_state, false) || !read_u8(iter, HERMES_KEY_ITEM_KIND, &item_kind, false) || !read_u32(iter, HERMES_KEY_PAGE_OFFSET, &page_offset, false) || !read_u8(iter, HERMES_KEY_PAGE_COUNT, &page_count, false) || !read_u32(iter, HERMES_KEY_TOTAL_BYTES, &total_bytes, false) || !read_u32(iter, HERMES_KEY_CONVERSATION_GENERATION, &generation, false) || !read_u8(iter, HERMES_KEY_FLAGS, &flags, false) || !read_bytes(iter, HERMES_KEY_PAYLOAD, &payload, HERMES_AUDIO_CHUNK_PAYLOAD_SIZE, &payload_length, false)) {
-    inbound_error(HERMES_ERROR_MALFORMED, "Invalid data from the phone. Try again.");
+  for (size_t i = 4u; i < 10u; i++) {
+    if (!read_u8(iter, u8_keys[i], &u8[i], false)) { inbound_invalid(HERMES_ERROR_MALFORMED); return; }
+  }
+  for (size_t i = 2u; i < 7u; i++) {
+    if (!read_u32(iter, u32_keys[i], &u32[i], false)) { inbound_invalid(HERMES_ERROR_MALFORMED); return; }
+  }
+  if (!read_bytes(iter, HERMES_KEY_PAYLOAD, &payload, HERMES_AUDIO_CHUNK_PAYLOAD_SIZE, &payload_length, false)) {
+    inbound_invalid(HERMES_ERROR_MALFORMED);
     return;
   }
+  uint8_t status = u8[4], error_code = u8[5], item_state = u8[6], item_kind = u8[7], page_count = u8[8], flags = u8[9];
+  uint32_t correlation_id = u32[2], item_id = u32[3], page_offset = u32[4], total_bytes = u32[5], generation = u32[6];
   if (payload_length > (kind == HERMES_KIND_AUDIO_BLOCK ? HERMES_AUDIO_CHUNK_PAYLOAD_SIZE : HERMES_CHUNK_PAYLOAD_SIZE)) {
-    inbound_error(HERMES_ERROR_TRANSFER_BOUND, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_TRANSFER_BOUND);
     return;
   }
   if (!s_inbound.active && s_inbound.transfer_id == transfer_id) {
     if (s_inbound.chunk_count == chunk_count && s_inbound.chunk_lengths[chunk_index] == payload_length &&
         memcmp(s_inbound.chunks + s_inbound.chunk_offsets[chunk_index], payload, payload_length) == 0) return;
-    inbound_error(HERMES_ERROR_DUPLICATE_CHUNK, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_DUPLICATE_CHUNK);
     return;
   }
   if (s_inbound.active && s_inbound.transfer_id != transfer_id) {
-    inbound_error(HERMES_ERROR_MALFORMED, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_MALFORMED);
     return;
   }
-  first_chunk = !s_inbound.active;
-  if (first_chunk) {
+  if (!s_inbound.active) {
     memset(&s_inbound, 0, sizeof(s_inbound));
     s_inbound.active = true;
     s_inbound_deadline_ms = deadline_after(HERMES_CHUNK_TIMEOUT_SECONDS);
@@ -3228,19 +3250,17 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
     s_inbound.generation = generation;
     s_inbound.flags = flags;
   } else if (!common_fields_equal(&s_inbound, protocol_version, kind, transfer_id, capture_id, chunk_count) || s_inbound.correlation_id != correlation_id || s_inbound.item_id != item_id || s_inbound.status != status || s_inbound.error_code != error_code || s_inbound.item_state != item_state || s_inbound.item_kind != item_kind || s_inbound.page_offset != page_offset || s_inbound.page_count != page_count || s_inbound.total_bytes != total_bytes || s_inbound.generation != generation || s_inbound.flags != flags) {
-    inbound_error(HERMES_ERROR_DUPLICATE_CHUNK, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_DUPLICATE_CHUNK);
     return;
   }
-  duplicate = (s_inbound.received_mask & (uint8_t)(1u << chunk_index)) != 0u;
-  if (duplicate) {
+  if ((s_inbound.received_mask & (uint8_t)(1u << chunk_index)) != 0u) {
     if (s_inbound.chunk_lengths[chunk_index] != payload_length || memcmp(s_inbound.chunks + s_inbound.chunk_offsets[chunk_index], payload, payload_length) != 0) {
-      inbound_error(HERMES_ERROR_DUPLICATE_CHUNK, "Invalid data from the phone. Try again.");
-      return;
+      inbound_invalid(HERMES_ERROR_DUPLICATE_CHUNK);
     }
     return;
   }
   if ((uint16_t)s_inbound.total_length + payload_length > HERMES_MAX_TRANSFER_BYTES) {
-    inbound_error(HERMES_ERROR_TRANSFER_BOUND, "Invalid data from the phone. Try again.");
+    inbound_invalid(HERMES_ERROR_TRANSFER_BOUND);
     return;
   }
   s_inbound.chunk_offsets[chunk_index] = s_inbound.total_length;
@@ -3521,6 +3541,9 @@ static void process_recent_page(const InboundTransfer *message) {
     ui_show_error(HERMES_ERROR_INVALID_RESPONSE, "The phone reply was invalid. Try again.");
     return;
   }
+  uint32_t offset = s_outbound.page_offset;
+  s_recent_next = s_recent_count && offset < message->total_bytes &&
+      s_recent_count < message->total_bytes - offset ? offset + s_recent_count : 0u;
   s_screen = HERMES_SCREEN_RECENT;
   ui_rebuild();
 }

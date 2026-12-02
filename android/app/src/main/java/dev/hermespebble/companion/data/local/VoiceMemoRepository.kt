@@ -16,6 +16,7 @@ data class VoiceMemo(
     val file: File,
     val receivedAt: Long,
     val durationMillis: Long,
+    val recovered: Boolean,
 )
 
 sealed interface MemoAcceptResult {
@@ -42,8 +43,8 @@ sealed interface MemoAcceptResult {
  * finished memo becomes `<receivedAt>-<key>.wav`. The key ties a file to one watch, capture
  * and checksum, so repeated or resent blocks are recognised. Memos streamed or logged while
  * recording collect in `partial/<watch>-<capture>.live` (stream) or `.log` (watch flash) until
- * their end piece arrives. App
- * backups exclude these files.
+ * their end piece arrives. A recovered WAV ends in `-recovered.wav`; the raw stream is
+ * retained so late pieces and the real end can still complete it. App backups exclude these files.
  */
 class VoiceMemoRepository(private val directory: File, private val clock: () -> Long = System::currentTimeMillis) {
     private val partials = File(directory, "partial")
@@ -54,12 +55,15 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
     fun accept(watch: String, block: VoiceMemoBlock): MemoAcceptResult {
         VoiceMemoCodec.validateBlock(block)
         require(watch.isNotBlank())
-        val key = "${watchKey(watch)}-${block.captureId}-${"%08x".format(block.checksum)}"
+        val prefix = "${watchKey(watch)}-${block.captureId}"
+        val key = "$prefix-${"%08x".format(block.checksum)}"
+        val part = File(partials, "$key.part")
         completed(key)?.let { memo ->
+            part.delete()
+            removeRecovered(prefix)
             return if (block.isFinal) MemoAcceptResult.Complete(memo, duplicate = true) else MemoAcceptResult.Accepted
         }
         partials.mkdirs()
-        val part = File(partials, "$key.part")
         if (block.offset == 0L) {
             removeAbandoned()
             part.writeBytes(block.payload) // A restart from zero replaces any earlier partial copy.
@@ -78,11 +82,14 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
         }
         if (part.length() < block.total) return MemoAcceptResult.Accepted
         val bytes = part.readBytes()
-        part.delete()
         if (bytes.size.toLong() != block.total || VoiceMemoCodec.crc32(bytes) != block.checksum) {
+            part.delete()
             return MemoAcceptResult.Corrupt("Memo checksum mismatch")
         }
-        return save(key, bytes)
+        return save(key, bytes).also {
+            part.delete()
+            if (it is MemoAcceptResult.Complete) removeRecovered(prefix)
+        }
     }
 
     /**
@@ -97,12 +104,10 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
         VoiceMemoCodec.validatePart(part)
         require(watch.isNotBlank())
         val prefix = "${watchKey(watch)}-${part.captureId}"
-        completedCapture(prefix)?.let { memo ->
-            return if (part.end != null) MemoAcceptResult.Complete(memo, duplicate = true) else MemoAcceptResult.Accepted
-        }
+        val end = part.end
+        if (end == null && completedCapture(prefix) != null) return MemoAcceptResult.Accepted
         partials.mkdirs()
         val live = File(partials, "$prefix.${if (part.stored) "stored" else if (logged) "log" else "live"}")
-        val end = part.end
         if (end == null) {
             if (!live.exists()) removeAbandoned()
             RandomAccessFile(live, "rw").use { file ->
@@ -112,13 +117,27 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
             }
             return MemoAcceptResult.Accepted
         }
+        val key = "$prefix-${"%08x".format(end.checksum)}"
+        completed(key)?.let { memo ->
+            if (VoiceMemoCodec.matchesWavLength(end.header, end.total, memo.file.length())) {
+                live.delete()
+                removeRecovered(prefix)
+                return MemoAcceptResult.Complete(memo, duplicate = true)
+            }
+        }
         if (!live.exists()) return MemoAcceptResult.Corrupt("No audio arrived for this memo")
         val data = live.readBytes()
-        live.delete()
         if (data.size.toLong() != end.total || VoiceMemoCodec.crc32(data) != end.checksum) {
+            // Stored memos retry from zero. Keep short live streams for recovery or late pieces.
+            if (part.stored || data.size.toLong() >= end.total) live.delete()
             return MemoAcceptResult.Corrupt("Streamed memo checksum mismatch")
         }
-        return save("$prefix-${"%08x".format(end.checksum)}", end.header + data)
+        return save(key, end.header + data).also {
+            if (it is MemoAcceptResult.Complete) {
+                live.delete()
+                removeRecovered(prefix)
+            }
+        }
     }
 
     /**
@@ -136,9 +155,18 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
             .filter { idleMillis == 0L || it.lastModified() <= cutoff }
             .mapNotNull { live ->
                 val data = live.readBytes()
-                live.delete()
-                val key = "${live.name.removeSuffix(extension)}-${"%08x".format(VoiceMemoCodec.crc32(data))}"
-                save(key, VoiceMemoCodec.headerFor(data.size) + data) as? MemoAcceptResult.Complete
+                val capturePrefix = live.name.removeSuffix(extension)
+                if (completedCapture(capturePrefix) != null) {
+                    live.delete()
+                    return@mapNotNull null
+                }
+                val key = "$capturePrefix-${"%08x".format(VoiceMemoCodec.crc32(data))}$RECOVERED_SUFFIX"
+                if (completed(key) != null) return@mapNotNull null
+                val result = save(key, VoiceMemoCodec.headerFor(data.size) + data)
+                if (result is MemoAcceptResult.Complete) {
+                    removeRecovered(capturePrefix, keep = result.memo.id)
+                    result
+                } else null
             }
     }
 
@@ -152,8 +180,16 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
         val receivedAt = clock()
         val target = File(directory, "$receivedAt-$key.wav")
         val temporary = File(directory, "$receivedAt-$key.tmp")
-        temporary.writeBytes(rendered.wav)
-        check(temporary.renameTo(target)) { "Could not save the memo" }
+        try {
+            temporary.outputStream().use { output ->
+                output.write(rendered.wav)
+                output.fd.sync()
+            }
+            check(temporary.renameTo(target)) { "Could not save the memo" }
+        } catch (error: Throwable) {
+            temporary.delete()
+            throw error
+        }
         refresh()
         return MemoAcceptResult.Complete(
             requireNotNull(completed(key)),
@@ -167,6 +203,11 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
     fun delete(id: String): Boolean {
         val memo = state.value.firstOrNull { it.id == id } ?: return false
         val deleted = memo.file.delete() || !memo.file.exists()
+        if (deleted && memo.recovered) {
+            val prefix = memo.id.substringAfter('-').removeSuffix(RECOVERED_SUFFIX).substringBeforeLast('-')
+            File(partials, "$prefix.live").delete()
+            File(partials, "$prefix.log").delete()
+        }
         refresh()
         return deleted
     }
@@ -176,10 +217,21 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
         state.value = scan()
     }
 
-    private fun completed(key: String): VoiceMemo? = state.value.firstOrNull { it.id.endsWith("-$key") }
+    private fun completed(key: String): VoiceMemo? = state.value.firstOrNull { it.id.substringAfter('-', "") == key }
 
-    /** A saved memo for this watch and capture, whatever its checksum. */
-    private fun completedCapture(prefix: String): VoiceMemo? = state.value.firstOrNull { it.id.contains("-$prefix-") }
+    /** A complete, verified memo for this watch and capture (excluding partial recoveries). */
+    private fun completedCapture(prefix: String): VoiceMemo? = state.value.firstOrNull {
+        !it.recovered && it.id.substringAfter('-', "").startsWith("$prefix-")
+    }
+
+    private fun removeRecovered(prefix: String, keep: String? = null) {
+        val removed = state.value.filter {
+            it.recovered && it.id != keep && it.id.substringAfter('-', "").startsWith("$prefix-")
+        }
+        if (removed.isEmpty()) return
+        removed.forEach { it.file.delete() }
+        refresh()
+    }
 
     private fun removeAbandoned() {
         val cutoff = clock() - ABANDONED_AFTER_MILLIS
@@ -197,6 +249,7 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
                 file = file,
                 receivedAt = id.substringBefore('-').toLongOrNull() ?: file.lastModified(),
                 durationMillis = VoiceMemoCodec.wavDurationMillis(file.length()),
+                recovered = id.endsWith(RECOVERED_SUFFIX),
             )
         }
         .sortedByDescending { it.receivedAt }
@@ -208,5 +261,6 @@ class VoiceMemoRepository(private val directory: File, private val clock: () -> 
 
     private companion object {
         const val ABANDONED_AFTER_MILLIS = 24L * 60 * 60 * 1000
+        const val RECOVERED_SUFFIX = "-recovered"
     }
 }

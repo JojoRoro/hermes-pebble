@@ -15,6 +15,7 @@ parser = argparse.ArgumentParser(parents=PebbleCommand._shared_parser())
 parser.add_argument('--pbw', default='build/hermes-pebble.pbw')
 parser.add_argument('--voice-only', action='store_true')
 parser.add_argument('--recent-voice-only', action='store_true')
+parser.add_argument('--send-contention-only', action='store_true')
 parser.add_argument('--long-scroll-only', action='store_true')
 parser.add_argument('--output', type=Path, default=Path('build/conversation-smoke'))
 args = parser.parse_args()
@@ -91,19 +92,19 @@ def send(kind, capture_id=0, correlation=0, status=0, flags=0, payload=b'', offs
         service.send_message(app_id, fields)
         time.sleep(.15)
 
-def dictate(words):
+def dictate(words, screenshots=True):
     app = voice_sessions.get(timeout=10)
     time.sleep(.5)
     voice.send_stop_audio()
     voice.send_dictation_result(TranscriptionResult.Success, [words.split()], app_uuid=app)
     time.sleep(1.5)
-    capture('after-dictation')
+    if screenshots: capture('after-dictation')
 
-def send_review(voice_reply=False):
+def send_review(voice_reply=False, screenshots=True):
     click(QemuButton.Button.Select)  # Review actions
-    capture('review-actions')
+    if screenshots: capture('review-actions')
     if voice_reply: click(QemuButton.Button.Down)
-    capture('voice-review-actions' if voice_reply else 'text-review-actions')
+    if screenshots: capture('voice-review-actions' if voice_reply else 'text-review-actions')
     click(QemuButton.Button.Select)  # Send
     return receive(kind=2)
 
@@ -170,6 +171,22 @@ ToolAppInstaller(connection,args.pbw,quiet=True).install()
 startup = receive()
 send(101, correlation=startup[2])
 time.sleep(.3)
+if args.send_contention_only:
+    click(QemuButton.Button.Select)
+    dictate('Say hello out loud', screenshots=False)
+    send(101)  # The background probe remains unanswered as the draft is sent.
+    probe = receive(kind=1)
+    request = send_review(voice_reply=True, screenshots=False)
+    receipt(request)
+    deferred = receive(kind=1, correlation=probe[17], exclude_transfer=probe[2])
+    send(101, correlation=deferred[2])
+    send(103, request[3], status=7)
+    fetch = receive(kind=6)
+    assert fetch[3] == request[3] and fetch[16] & 16
+    assert not faults, faults
+    print('Send with voice interrupted a background handshake and the handshake resumed.', flush=True)
+    service.shutdown()
+    raise SystemExit(0)
 if args.voice_only:
     click(QemuButton.Button.Select)
     dictate('Say hello out loud')
@@ -270,12 +287,23 @@ if not args.long_scroll_only and not args.recent_voice_only:
     raise SystemExit(0)
 # Open a saved completed request without dictation or any live Hermes call.
 # Separate runs keep the SDK emulator's long-lived connection out of this test.
-for _ in range(3): click(QemuButton.Button.Down)
+send(101)  # A phone probe starts a background handshake.
+probe = receive(kind=1)
+for _ in range(5): click(QemuButton.Button.Down)
 click(QemuButton.Button.Select)  # Recent
 recent = receive(kind=5)
 second = {3: 4242}
+newest = json.dumps(dict(items=[dict(captureId=4321, itemId=43, kind=1, state=7, preview='Newer answer')])).encode()
+send(104, correlation=recent[2], payload=newest, total=2)
+deferred = receive(kind=1, correlation=probe[17], exclude_transfer=probe[2])
+send(101, correlation=deferred[2])
+time.sleep(.3)
+click(QemuButton.Button.Down)
+click(QemuButton.Button.Select)  # Older
+recent = receive(kind=5)
+assert recent[12] == 1, recent  # PageOffset
 payload = json.dumps(dict(items=[dict(captureId=4242, itemId=42, kind=1, state=7, preview='Long answer')])).encode()
-send(104, correlation=recent[2], payload=payload)
+send(104, correlation=recent[2], payload=payload, offset=1, total=2)
 time.sleep(.3)
 click(QemuButton.Button.Select)
 fetch = receive(kind=6)

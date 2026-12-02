@@ -437,7 +437,8 @@ private fun NotesScreen(state: HermesUiState, viewModel: AppViewModel, onRequest
                     Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             val seconds = (memo.durationMillis + 500) / 1000
-                            Text("Voice memo · ${seconds / 60}:${"%02d".format(seconds % 60)}", style = MaterialTheme.typography.titleMedium)
+                            val title = if (memo.recovered) "Partial recording" else "Voice memo"
+                            Text("$title · ${seconds / 60}:${"%02d".format(seconds % 60)}", style = MaterialTheme.typography.titleMedium)
                             Text(java.text.DateFormat.getDateTimeInstance().format(java.util.Date(memo.receivedAt)))
                         }
                         TextButton(onClick = { viewModel.toggleMemoPlayback(memo) }) { Text(if (playing == memo.id) "Stop" else "Play") }
@@ -538,7 +539,7 @@ private fun DiagnosticsScreen(
         Text("Voice memos", style = MaterialTheme.typography.titleMedium)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Switch(
-                checked = state.settings?.liveMemoPlaybackEnabled != false,
+                checked = state.settings?.liveMemoPlaybackEnabled == true,
                 onCheckedChange = viewModel::setLiveMemoPlaybackEnabled,
             )
             Text("Play streamed memos live on this phone", modifier = Modifier.padding(start = 8.dp))

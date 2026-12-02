@@ -30,7 +30,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -271,9 +270,7 @@ class PebbleBridge(
         val settings = settingsRepository.current()
         val offset = requestedOffset.coerceAtLeast(0)
         val count = requestedCount.coerceIn(0, WireProtocol.MAX_RECENT_ITEMS)
-        val recent = commandRepository.observeRecent(settings.profileId, 50).first()
-            .filter { it.watchIdentifier == watch && it.captureId != null }
-        val page = recent.drop(offset).take(count)
+        val (page, total) = commandRepository.watchRecent(settings.profileId, watch, count, offset)
         val payload = RecentPagePayload(
             items = page.map { item ->
                 RecentItemPayload(
@@ -291,7 +288,7 @@ class PebbleBridge(
             correlationId = request.transferId,
             pageOffset = offset.toLong(),
             pageCount = page.size,
-            totalBytes = recent.size.toLong(),
+            totalBytes = total.toLong(),
             generation = settings.conversationGeneration,
             payload = json.encodeToString(payload).toByteArray(Charsets.UTF_8),
         )

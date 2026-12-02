@@ -61,7 +61,12 @@ class AppContainer(context: Context) {
     )
     val liveMemoPlayer by lazy {
         dev.hermespebble.companion.pebble.LiveMemoPlayer(applicationScope) {
-            runCatching { settingsRepository.current().liveMemoPlaybackEnabled }.getOrDefault(true)
+            dev.hermespebble.companion.pebble.resolveLiveMemoPlaybackEnabled(
+                readEnabled = { settingsRepository.current().liveMemoPlaybackEnabled },
+                onError = { error ->
+                    DiagnosticLog.record("Memo", "Live playback preference unavailable: ${error.javaClass.simpleName}")
+                },
+            )
         }
     }
     val secretStore = SecretStore(applicationContext)

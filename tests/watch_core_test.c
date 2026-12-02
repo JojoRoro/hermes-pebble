@@ -95,12 +95,16 @@ int main(void) {
   sizes[20] = 2;
   assert(!storage_read_u32(20, &value));
 
-  PendingCapture capture = { .operation = HERMES_PENDING_REQUEST, .capture_id = 5,
+  s_counter = 1u;
+  PendingCapture capture = { .operation = HERMES_PENDING_REQUEST, .capture_id = mix_capture_id(s_counter),
     .transfer_id = 9, .generation = 0, .length = 1024 };
   memset(capture.text, 'a', capture.length);
   assert(storage_save_pending(&capture));
+  s_identity_valid = true;
+  uint32_t later_capture;
+  assert(storage_next_capture_id(&later_capture) && later_capture != capture.capture_id);
   assert(storage_load_pending());
-  assert(s_pending.capture_id == 5 && s_pending.generation == 0 && s_pending.length == 1024);
+  assert(s_pending.capture_id == capture.capture_id && s_pending.generation == 0 && s_pending.length == 1024);
   assert(memcmp(s_pending.text, capture.text, 1024) == 0);
   stored[HERMES_STORAGE_KEY_CHUNK_BASE][1] ^= 1;
   assert(!storage_load_pending());
@@ -258,7 +262,102 @@ int main(void) {
   probe.correlation_id = 0;
   assert(!queue_phone_probe(&probe));
 
-  puts("Watch storage, parser, UTF-8, Back navigation, menu, and handshake checks passed");
+  // Saved text drafts survive unrelated capture counter advances across restarts, while counter
+  // rollbacks or tampered counters still fail as corrupt.
+  memset(stored, 0, sizeof(stored));
+  memset(sizes, 0, sizeof(sizes));
+  s_counter = 0u;
+  s_install_hash = 0u;
+  s_identity_valid = false;
+  s_storage_corrupt = false;
+  s_exiting = false;
+  storage_init();
+  assert(s_identity_valid && !s_storage_corrupt && s_counter == 0u);
+  uint32_t draft_capture_id = 0u;
+  assert(storage_next_capture_id(&draft_capture_id) && draft_capture_id != 0u && s_counter == 1u);
+  PendingCapture draft = { .operation = HERMES_PENDING_REQUEST, .capture_id = draft_capture_id,
+    .transfer_id = 77u, .generation = 2u, .length = 11u };
+  memcpy(draft.text, "hello draft", 12u);
+  assert(storage_save_pending(&draft));
+  uint32_t unrelated_id1 = 0u, unrelated_id2 = 0u;
+  assert(storage_next_capture_id(&unrelated_id1) && storage_next_capture_id(&unrelated_id2));
+  assert(s_counter == 3u && unrelated_id1 != draft_capture_id && unrelated_id2 != draft_capture_id);
+  memset(&s_pending, 0, sizeof(s_pending));
+  s_counter = 0u;
+  s_storage_corrupt = false;
+  storage_init();
+  assert(!s_storage_corrupt && s_counter == 3u && s_pending.operation == HERMES_PENDING_REQUEST);
+  assert(s_pending.capture_id == draft_capture_id && strcmp(s_pending.text, "hello draft") == 0);
+  uint8_t saved_counter_byte = stored[HERMES_STORAGE_KEY_PENDING_META][28];
+  stored[HERMES_STORAGE_KEY_PENDING_META][28] = 2u;
+  assert(!storage_load_pending() && s_storage_corrupt);
+  stored[HERMES_STORAGE_KEY_PENDING_META][28] = saved_counter_byte;
+  assert(storage_load_pending() && !s_storage_corrupt);
+  assert(storage_write_u32(HERMES_STORAGE_KEY_COUNTER, 0u));
+  storage_init();
+  assert(s_storage_corrupt);
+
+  // Foreground actions yield background transfers (rescheduling ink/handshake/audio/result fetch)
+  // and report explicit errors for non-background contention or unavailable messaging.
+  const char *fg_err = NULL;
+  uint8_t yielded = HERMES_KIND_NONE;
+  s_app_message_open = true;
+  s_exiting = false;
+  s_ink_saved = true;
+  s_ink_corrupt = false;
+  s_ink_sync_requested = false;
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_INK_BLOCK, .phase = HERMES_OUT_WAIT_REPLY };
+  assert(outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_INK_BLOCK && !s_outbound.active && s_ink_sync_requested);
+
+  // Handshake yields for foreground actions, preserving phone probe correlation and deferred flag.
+  s_phone_probe_id = 0u;
+  s_handshake_deferred = false;
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_HANDSHAKE,
+    .phase = HERMES_OUT_WAIT_REPLY, .correlation_id = 88u };
+  assert(outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_HANDSHAKE && !s_outbound.active && s_phone_probe_id == 88u && s_handshake_deferred);
+  // Startup handshake (correlation_id == 0) also sets s_handshake_deferred so it resumes when idle.
+  s_phone_probe_id = 0u;
+  s_handshake_deferred = false;
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_HANDSHAKE,
+    .phase = HERMES_OUT_WAIT_REPLY, .correlation_id = 0u };
+  assert(outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_HANDSHAKE && !s_outbound.active && s_phone_probe_id == 0u && s_handshake_deferred);
+  // Handshake does not yield itself when yield_handshake == false (start_handshake path).
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_HANDSHAKE, .phase = HERMES_OUT_WAIT_CHUNK };
+  assert(!outbound_check_foreground(false, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_NONE && s_outbound.active && fg_err != NULL);
+
+  // Audio status yields and re-queues pending reply if it matches s_audio_reply.
+  s_audio_reply = (AudioReply){ .session = 50u, .request = 60u, .pending = false };
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_AUDIO_STATUS,
+    .phase = HERMES_OUT_RETRY_WAIT, .capture_id = 50u, .correlation_id = 60u };
+  assert(outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_AUDIO_STATUS && !s_outbound.active && s_audio_reply.pending);
+
+  // Background result fetch yields and clears loading/prefetch/inbound result page state.
+  s_result_loading = true;
+  s_result_prefetch = true;
+  s_inbound = (InboundTransfer){ .active = true, .kind = HERMES_KIND_RESULT_PAGE };
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_FETCH_RESULT, .phase = HERMES_OUT_WAIT_REPLY };
+  assert(outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_FETCH_RESULT && !s_outbound.active && !s_result_loading && !s_result_prefetch && !s_inbound.active);
+
+  // Active foreground transfer (SUBMIT_REQUEST) is not clobbered; caller gets busy error.
+  s_outbound = (OutboundTransfer){ .active = true, .kind = HERMES_KIND_SUBMIT_REQUEST, .phase = HERMES_OUT_WAIT_RECEIPT };
+  fg_err = NULL;
+  assert(!outbound_check_foreground(true, &yielded, &fg_err));
+  assert(yielded == HERMES_KIND_NONE && s_outbound.active && fg_err != NULL && strstr(fg_err, "in progress"));
+
+  // Closed AppMessage channel reports unavailable error instead of silently returning.
+  s_outbound.active = false;
+  s_app_message_open = false;
+  fg_err = NULL;
+  assert(!outbound_check_foreground(true, &yielded, &fg_err));
+  assert(fg_err != NULL && strstr(fg_err, "unavailable"));
+
+  puts("Watch storage, parser, UTF-8, Back navigation, menu, handshake, draft recovery, and outbound contention checks passed");
   free(s_visible_output);
   return 0;
 }

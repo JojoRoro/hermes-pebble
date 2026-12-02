@@ -1,9 +1,26 @@
 package dev.hermespebble.companion.pebble
 
+import kotlinx.coroutines.CancellationException
 import kotlin.math.abs
 import kotlin.math.sign
 import kotlin.math.sqrt
 import kotlin.math.tanh
+
+/**
+ * Reads the live-playback preference; any non-cancellation error fails silent (`false`) so
+ * audio never plays out loud when preferences cannot be read.
+ */
+suspend fun resolveLiveMemoPlaybackEnabled(
+    readEnabled: suspend () -> Boolean,
+    onError: (Exception) -> Unit = {},
+): Boolean = try {
+    readEnabled()
+} catch (error: CancellationException) {
+    throw error
+} catch (error: Exception) {
+    onError(error)
+    false
+}
 
 /**
  * Turns a stream-mode memo's ADPCM into playable PCM as it arrives. Unlike

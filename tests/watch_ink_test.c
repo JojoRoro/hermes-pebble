@@ -64,13 +64,14 @@ int main(int argc, char **argv) {
   ink_undo(NULL, NULL); assert(s_ink_length == INK_HEADER);
 
   // Existing maximum transcript and preferences coexist with a full ink note.
-  PendingCapture capture = {.operation = HERMES_PENDING_REQUEST, .capture_id = 4, .transfer_id = 8, .length = 1024};
-  memset(capture.text, 'a', 1024); assert(storage_save_pending(&capture));
   uint8_t identity[16] = {1};
   assert(persist_write_data(HERMES_STORAGE_KEY_INSTALL, identity, 16) == 16);
   assert(storage_write_u32(HERMES_STORAGE_KEY_COUNTER, 10));
   assert(storage_write_u32(HERMES_STORAGE_KEY_GENERATION, 0));
   assert(storage_write_u32(HERMES_STORAGE_KEY_TOUCH_NAVIGATION, 1));
+  storage_init();
+  PendingCapture capture = {.operation = HERMES_PENDING_REQUEST, .capture_id = mix_capture_id(s_counter), .transfer_id = 8, .length = 1024};
+  memset(capture.text, 'a', 1024); assert(storage_save_pending(&capture));
   s_ink_length = INK_CAPACITY;
   for (uint16_t i = INK_HEADER; i < INK_CAPACITY; i += 2) { s_ink[i] = i % INK_WIDTH; s_ink[i + 1] = 50; }
   s_ink[INK_CAPACITY - 2] = INK_MARKER; s_ink[INK_CAPACITY - 1] = INK_PEN_UP;
@@ -88,7 +89,7 @@ int main(int argc, char **argv) {
   stored[INK_STORAGE_BASE][22] ^= 1; ink_load();
   assert(s_ink_corrupt && !s_ink_saved);
   assert(ink_clear_saved());
-  assert(storage_load_pending() && s_pending.capture_id == 4);
+  assert(storage_load_pending() && s_pending.capture_id == capture.capture_id);
   // Capacity reserves pen-up; even a final stroke stays structurally valid.
   s_ink_length = INK_CAPACITY - 4; s_ink_stroke_start = s_ink_length; s_ink_pen_down = true;
   ink_add_point(1, 1); ink_add_point(5, 7); ink_end_stroke();

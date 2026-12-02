@@ -3,6 +3,11 @@ package dev.hermespebble.companion.pebble
 import dev.hermespebble.companion.data.local.MemoAcceptResult
 import dev.hermespebble.companion.data.local.VoiceMemoRepository
 import io.rebble.pebblekit2.common.model.PebbleDictionaryItem
+import java.io.File
+import java.io.IOException
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -205,12 +210,30 @@ fun main(args: Array<String>) {
         check(reopened.memos.value.map { it.id } == repository.memos.value.map { it.id })
         check(reopened.delete(complete.memo.id) && !complete.memo.file.exists())
         check(!reopened.delete(complete.memo.id) && reopened.memos.value.size == 1)
+
+        // Commit failure in RAM mode must preserve the partial file (and clean up .tmp) so retry succeeds.
+        now += 1000
+        val retryParts = blocks(memo, 82)
+        retryParts.dropLast(1).forEach { check(repository.accept("watch", it) == MemoAcceptResult.Accepted) }
+        val watchHash = MessageDigest.getInstance("SHA-256").digest("watch".toByteArray()).take(4).joinToString("") { "%02x".format(it) }
+        val ramKey = "$watchHash-82-${"%08x".format(retryParts.first().checksum)}"
+        val blockedTarget = File(directory, "$now-$ramKey.wav")
+        check(blockedTarget.mkdir())
+        File(blockedTarget, "keep").writeText("Force rename failure")
+        rejected { repository.accept("watch", retryParts.last()) }
+        check(File(directory, "partial/$ramKey.part").exists())
+        check(directory.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+        check(blockedTarget.deleteRecursively())
+        val recovered = repository.accept("watch", retryParts.last()) as MemoAcceptResult.Complete
+        check(!recovered.duplicate && recovered.memo.file.readBytes().contentEquals(VoiceMemoCodec.toWav(VoiceMemoCodec.decode(memo))))
+        check(!File(directory, "partial/$ramKey.part").exists())
     } finally {
         directory.deleteRecursively()
     }
     liveModes(memo)
-    println("Voice memo phone checks: C fixture decode, ADPCM/WAV, validation, dictionary decode, repository append/duplicate/gap/conflict/corrupt/cleanup/delete, " +
-        "stream decode, watch-flash items, piece reassembly, incomplete recovery and live level passed")
+    livePlaybackPreferenceChecks()
+    println("Voice memo phone checks: C fixture decode, ADPCM/WAV, validation, dictionary decode, repository append/duplicate/gap/conflict/corrupt/cleanup/delete/commit-failure/salvage-upgrade, " +
+        "stream decode, watch-flash items, piece reassembly, incomplete recovery, live level and preference fail-silent passed")
 }
 
 private fun le32(value: Long) = ByteArray(4) { (value shr (8 * it)).toByte() }
@@ -318,10 +341,54 @@ private fun liveModes(memo: ByteArray) {
         pieces.take(5).forEach { repository.acceptPart("watch", VoiceMemoPart(506, it.offset, it.payload), logged = true) }
         check(repository.finishIncomplete("watch", logged = true, idleMillis = 60_000).isEmpty())
         val cut = repository.finishIncomplete("watch", logged = false).single()
-        check(cut.memo.durationMillis == 750L) // 3,000 bytes = 6,000 samples.
+        check(cut.memo.recovered && cut.memo.durationMillis == 750L)
         check(repository.finishIncomplete("watch", logged = true, captureId = 506).single().memo.durationMillis == 375L)
-        check(java.io.File(directory, "partial").listFiles().orEmpty().isEmpty())
         check(repository.memos.value.size == 6)
+        check(repository.finishIncomplete("watch", logged = false).isEmpty())
+
+        val reopened = VoiceMemoRepository(directory) { now }
+        val cutEnd = VoiceMemoPart(505, endPart.offset, endPart.payload, endPart.end)
+        check(reopened.acceptPart("watch", cutEnd) is MemoAcceptResult.Corrupt)
+        pieces.drop(10).forEach { reopened.acceptPart("watch", VoiceMemoPart(505, it.offset, it.payload)) }
+
+        // Block the WAV rename, then retry the end without resending already acknowledged data.
+        val raw = java.io.File(directory, "partial").listFiles().orEmpty().single { it.name.endsWith("-505.live") }
+        val fullName = "$now-${raw.nameWithoutExtension}-${"%08x".format(crc)}.wav"
+        val renameBlocker = java.io.File(directory, fullName)
+        check(renameBlocker.mkdir())
+        java.io.File(renameBlocker, "keep").writeText("Force rename failure")
+        check(runCatching { reopened.acceptPart("watch", cutEnd) }.isFailure)
+        check(raw.length() == data.size.toLong())
+        check(renameBlocker.deleteRecursively())
+
+        val full = VoiceMemoRepository(directory) { now }
+        val recoveredTransfer = full.acceptPart("watch", cutEnd) as MemoAcceptResult.Complete
+        check(!recoveredTransfer.duplicate && !recoveredTransfer.memo.recovered)
+        check(recoveredTransfer.memo.file.readBytes().contentEquals(streamed.memo.file.readBytes()))
+        check(!raw.exists() && !cut.memo.file.exists())
+        check((full.acceptPart("watch", cutEnd) as MemoAcceptResult.Complete).duplicate)
+        // Late duplicate data chunk after full completion must not recreate a partial file.
+        check(full.acceptPart("watch", VoiceMemoPart(505, pieces[0].offset, pieces[0].payload)) == MemoAcceptResult.Accepted)
+        check(!raw.exists())
+
+        // Commit failure in finishIncomplete must preserve the raw partial file and clean up .tmp.
+        now += 1000
+        val watchHash = MessageDigest.getInstance("SHA-256").digest("watch".toByteArray()).take(4).joinToString("") { "%02x".format(it) }
+        val partialSlice = pieces.take(6)
+        partialSlice.forEach { check(full.acceptPart("watch", VoiceMemoPart(509, it.offset, it.payload)) == MemoAcceptResult.Accepted) }
+        val partialBytes = ByteArray(partialSlice.sumOf { it.payload.size }).also { out ->
+            var pos = 0
+            partialSlice.forEach { it.payload.copyInto(out, pos); pos += it.payload.size }
+        }
+        val blockedSalvage = File(directory, "$now-$watchHash-509-${"%08x".format(VoiceMemoCodec.crc32(partialBytes))}-recovered.wav")
+        check(blockedSalvage.mkdir())
+        File(blockedSalvage, "keep").writeText("Force rename failure")
+        rejected { full.finishIncomplete("watch", logged = false, captureId = 509) }
+        check(File(directory, "partial/$watchHash-509.live").exists())
+        check(directory.listFiles().orEmpty().none { it.name.endsWith(".tmp") })
+        check(blockedSalvage.deleteRecursively())
+        val recoveredSalvage = full.finishIncomplete("watch", logged = false, captureId = 509).single()
+        check(recoveredSalvage.memo.recovered && recoveredSalvage.memo.durationMillis == 450L)
     } finally {
         directory.deleteRecursively()
     }
@@ -355,4 +422,25 @@ private fun liveModes(memo: ByteArray) {
     val clicked = out.subList(clickAt, clickAt + 200).maxOf { abs(it.toInt()) }
     check(clicked <= 16_000) { "Live click reached $clicked" }
     check(out.subList(clickAt + 1600, 5 * second).maxOf { abs(it.toInt()) } in 5_000..14_000) // Recovers at once.
+}
+
+private fun livePlaybackPreferenceChecks() = runBlocking {
+    var errors = 0
+    check(resolveLiveMemoPlaybackEnabled(readEnabled = { true }, onError = { errors++ }))
+    check(!resolveLiveMemoPlaybackEnabled(readEnabled = { false }, onError = { errors++ }))
+    check(errors == 0)
+
+    // Preference read errors must fail silent (false), never default to playing audio aloud.
+    check(!resolveLiveMemoPlaybackEnabled(readEnabled = { throw IOException("DataStore read failed") }, onError = { errors++ }))
+    check(!resolveLiveMemoPlaybackEnabled(readEnabled = { throw IllegalStateException("Corrupt preferences") }, onError = { errors++ }))
+    check(errors == 2)
+
+    // Coroutine cancellation must propagate rather than being swallowed.
+    var cancelled = false
+    try {
+        resolveLiveMemoPlaybackEnabled(readEnabled = { throw CancellationException("cancelled") }, onError = { errors++ })
+    } catch (_: CancellationException) {
+        cancelled = true
+    }
+    check(cancelled && errors == 2)
 }

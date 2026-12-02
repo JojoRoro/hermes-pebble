@@ -308,7 +308,7 @@ class SettingsRepository internal constructor(
             capabilitiesCheckedAtMillis = storedCapabilities?.checkedAtMillis,
             resultNotificationsEnabled = preferences[RESULT_NOTIFICATIONS_ENABLED] ?: false,
             briefWatchRepliesEnabled = preferences[BRIEF_WATCH_REPLIES_ENABLED] ?: false,
-            liveMemoPlaybackEnabled = preferences[LIVE_MEMO_PLAYBACK_ENABLED] ?: true,
+            liveMemoPlaybackEnabled = preferences[LIVE_MEMO_PLAYBACK_ENABLED] ?: false,
             autoNewConversationHours = preferences[AUTO_NEW_CONVERSATION_HOURS] ?: DEFAULT_AUTO_NEW_CONVERSATION_HOURS,
         )
     }
@@ -349,7 +349,7 @@ data class HermesSettings(
     val resultNotificationsEnabled: Boolean = false,
     val briefWatchRepliesEnabled: Boolean = false,
     /** Play stream-mode voice memos on the phone speaker while they are recorded. */
-    val liveMemoPlaybackEnabled: Boolean = true,
+    val liveMemoPlaybackEnabled: Boolean = false,
     val autoNewConversationHours: Int = DEFAULT_AUTO_NEW_CONVERSATION_HOURS,
 ) {
     val hasHermesKey: Boolean

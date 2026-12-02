@@ -286,6 +286,11 @@ object VoiceMemoCodec {
     fun wavDurationMillis(wavBytes: Long, sampleRate: Int = SAMPLE_RATE): Long =
         ((wavBytes - 44).coerceAtLeast(0) / 2) * 1000 / sampleRate
 
+    fun matchesWavLength(header: ByteArray, compressedBytes: Long, wavBytes: Long): Boolean {
+        val samples = u32(header, 8)
+        return samples > 0 && (samples + 1) / 2 == compressedBytes && wavBytes == 44 + samples * 2
+    }
+
     private fun u32(bytes: ByteArray, offset: Int): Long =
         (0 until 4).fold(0L) { acc, i -> acc or ((bytes[offset + i].toLong() and 0xff) shl (8 * i)) }
 }

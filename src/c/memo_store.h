@@ -23,6 +23,7 @@
 #define WM_RING 4096u
 #define WM_SEND_CHUNKS 3u
 #define WM_DELETE_TICK_MS 60u
+#define WM_INDEX_RETRY_MS 1000u
 #define WM_PLAY_TICK_MS 50u
 #define WM_PLAY_RING 4096u
 #define WM_RETRY_MS 1000u
@@ -48,6 +49,11 @@ typedef struct __attribute__((packed)) {
   uint8_t flags, coverage;
 } WmEntry;
 
+typedef struct __attribute__((packed)) {
+  int32_t slot; /* One-based, as in the original active marker. */
+  WmEntry entry;
+} WmActive;
+
 typedef struct {
   MemoPlayback decoder;
   uint32_t head, tail, offset;
@@ -65,10 +71,10 @@ typedef struct {
   time_t started_s;
   uint32_t capacity, written, crc, callbacks;
   uint32_t send_offset, send_flight, send_transfer, delete_left, delete_total;
-  uint16_t started_ms, failed;
+  uint16_t started_ms, failed, work_ms;
   int8_t rec_slot, play_slot, send_slot, delete_slot;
   uint8_t view, selected, item, level, send_state, send_retries, send_rounds;
-  bool in_flight, flight_end, confirm_delete, delete_resume;
+  bool in_flight, flight_end, confirm_delete, delete_resume, index_dirty;
   char note[80];
   char subtitle[32];
 } WatchMemos;
@@ -109,10 +115,27 @@ static bool wm_save_index(void) {
   uint32_t magic = WM_INDEX_MAGIC;
   memcpy(bytes, &magic, 4u);
   memcpy(bytes + 4u, s_wm->entries, sizeof(s_wm->entries));
-  return persist_write_data(WM_KEY_INDEX, bytes, sizeof(bytes)) == (int)sizeof(bytes);
+  if (persist_write_data(WM_KEY_INDEX, bytes, sizeof(bytes)) != (int)sizeof(bytes)) {
+    s_wm->index_dirty = true;
+    return false;
+  }
+  if (s_wm->rec_slot < 0 && persist_exists(WM_KEY_ACTIVE) && persist_delete(WM_KEY_ACTIVE) != 0) {
+    s_wm->index_dirty = true;
+    return false;
+  }
+  s_wm->index_dirty = false;
+  return true;
 }
 
 static bool wm_audio_busy(void) { return s_wm && (s_wm->rec_slot >= 0 || s_wm->player != NULL); }
+
+static bool wm_has_deleting(void) {
+  if (s_wm->delete_slot >= 0) return true;
+  for (uint8_t i = 0; i < WM_SLOTS; i++) {
+    if (s_wm->entries[i].capture != 0u && (s_wm->entries[i].flags & WM_FLAG_DELETING)) return true;
+  }
+  return false;
+}
 
 /* ---- Deleting ------------------------------------------------------------------------ */
 
@@ -129,16 +152,22 @@ static void wm_delete_step(void) {
     if (s_wm->delete_slot < 0) return;
   }
   uint8_t slot = (uint8_t)s_wm->delete_slot;
+  bool deleted_chunk = false;
   if (s_wm->delete_left > 0u) {
     s_wm->delete_left--;
     uint32_t key = wm_key(slot, s_wm->delete_left);
     /* After a restart some values may already be gone: do not add tombstones for them. */
-    if (!s_wm->delete_resume || persist_exists(key)) persist_delete(key);
+    if (!s_wm->delete_resume || persist_exists(key)) {
+      persist_delete(key);
+      deleted_chunk = true;
+    }
   }
   if (s_wm->delete_left == 0u) {
     memset(&s_wm->entries[slot], 0, sizeof(WmEntry));
     s_wm->delete_slot = -1;
     s_wm->delete_resume = false;
+    (void)wm_save_index();
+  } else if (deleted_chunk && s_wm->index_dirty) {
     (void)wm_save_index();
   }
   wm_redraw();
@@ -221,21 +250,33 @@ static void wm_play_start(uint8_t slot) {
   wm_redraw();
 }
 
-/* Work timer: playback when playing, otherwise deletes; both pause while recording. */
+/* Work timer: playback when playing, otherwise deletes or dirty index retries; paused while recording. */
 static void wm_work_tick(void *context) {
   (void)context;
   s_wm_work_timer = NULL;
+  s_wm->work_ms = 0u;
   if (s_wm->player) wm_play_tick();
-  else if (s_wm->rec_slot < 0) wm_delete_step();
+  else if (s_wm->rec_slot < 0) {
+    if (wm_has_deleting()) wm_delete_step();
+    else if (s_wm->index_dirty && wm_save_index()) wm_redraw();
+  }
   wm_work_schedule();
 }
 
 static void wm_work_schedule(void) {
-  if (s_wm_work_timer) return;
-  bool deleting = s_wm->delete_slot >= 0;
-  for (uint8_t i = 0; i < WM_SLOTS && !deleting; i++) deleting = s_wm->entries[i].capture != 0u && (s_wm->entries[i].flags & WM_FLAG_DELETING);
-  if (s_wm->player) s_wm_work_timer = app_timer_register(WM_PLAY_TICK_MS, wm_work_tick, NULL);
-  else if (deleting && s_wm->rec_slot < 0) s_wm_work_timer = app_timer_register(WM_DELETE_TICK_MS, wm_work_tick, NULL);
+  uint16_t interval = 0u;
+  if (s_wm->player) interval = WM_PLAY_TICK_MS;
+  else if (s_wm->rec_slot < 0) {
+    if (wm_has_deleting()) interval = WM_DELETE_TICK_MS;
+    else if (s_wm->index_dirty) interval = WM_INDEX_RETRY_MS;
+  }
+  if (interval == 0u) return;
+  if (s_wm_work_timer) {
+    if (interval >= s_wm->work_ms) return;
+    app_timer_cancel(s_wm_work_timer);
+  }
+  s_wm->work_ms = interval;
+  s_wm_work_timer = app_timer_register(interval, wm_work_tick, NULL);
 }
 
 /* ---- Sending to the phone ------------------------------------------------------------ */
@@ -379,7 +420,7 @@ static bool wm_receipt(const InboundTransfer *message) {
   s_wm_send_timer = NULL;
   if (message->error_code == HERMES_ERROR_NONE && message->status == HERMES_STATUS_NOTE_SAVED) {
     e->flags |= WM_FLAG_ON_PHONE;
-    (void)wm_save_index();
+    if (!wm_save_index()) wm_work_schedule();
     wm_send_finish(false);
   } else if (++s_wm->send_rounds > 1u) {
     wm_send_finish(true);
@@ -438,8 +479,11 @@ static void wm_finish_recording(const char *note) {
   s_wm->ring = NULL;
   s_wm->view = WM_VIEW_LIST;
   s_wm->selected = keep ? 1u : 0u;
-  (void)wm_save_index();
-  persist_delete(WM_KEY_ACTIVE);
+  if (!wm_save_index()) {
+    WmActive active = { .slot = slot + 1, .entry = *e };
+    (void)persist_write_data(WM_KEY_ACTIVE, &active, sizeof(active));
+    snprintf(text, sizeof(text), "Memo index unavailable. Free space to retry.");
+  }
   if (keep) vibes_short_pulse();
   wm_set_note(text);
   wm_work_schedule();
@@ -482,6 +526,10 @@ static void wm_on_stopped(MicCaptureStopReason reason, void *context) {
 
 static void wm_start_recording(void) {
   if (wm_audio_busy()) return;
+  if ((s_wm->index_dirty || persist_exists(WM_KEY_ACTIVE)) && !wm_save_index()) {
+    wm_set_note("Memo index unavailable. Free space to retry.");
+    return;
+  }
   if (!memo_mic_available()) { wm_set_note(memo_start_error(MicCaptureStartErrUnavailable)); return; }
   int8_t slot = -1;
   for (uint8_t i = 0; i < WM_SLOTS && slot < 0; i++) if (s_wm->entries[i].capture == 0u) slot = (int8_t)i;
@@ -493,7 +541,7 @@ static void wm_start_recording(void) {
   uint8_t *ring = heap_bytes_free() >= MEMO_HEAP_RESERVE + WM_RING ? malloc(WM_RING) : NULL;
   if (!ring) { wm_set_note("Not enough free memory on the watch to record."); return; }
   (void)memo_encoder_begin_ring(&s_wm->encoder, ring, WM_RING);
-  int32_t active = slot + 1;
+  WmActive active = { .slot = slot + 1 };
   if (persist_write_data(WM_KEY_ACTIVE, &active, sizeof(active)) != (int)sizeof(active)) {
     free(ring);
     wm_set_note("Watch storage is not available.");
@@ -860,15 +908,17 @@ static void wm_init(void) {
     memcpy(&magic, bytes, 4u);
     if (magic == WM_INDEX_MAGIC) memcpy(s_wm->entries, bytes + 4u, sizeof(s_wm->entries));
   }
-  int32_t active = 0;
-  if (persist_read_data(WM_KEY_ACTIVE, &active, sizeof(active)) == (int)sizeof(active) && active >= 1 && active <= (int32_t)WM_SLOTS) {
+  WmActive active = {0};
+  int marker_size = persist_read_data(WM_KEY_ACTIVE, &active, sizeof(active));
+  if ((marker_size == (int)sizeof(active) || marker_size == (int)sizeof(active.slot)) &&
+      active.slot >= 1 && active.slot <= (int32_t)WM_SLOTS) {
     /* A recording that never finished: the resuming delete skips values that do not exist. */
-    uint8_t slot = (uint8_t)(active - 1);
+    uint8_t slot = (uint8_t)(active.slot - 1);
     if (s_wm->entries[slot].capture == 0u || s_wm->entries[slot].length == 0u) {
-      s_wm->entries[slot] = (WmEntry){ .capture = 1u, .length = WM_MAX_CHUNKS * WM_CHUNK, .flags = WM_FLAG_DELETING };
-      (void)wm_save_index();
+      s_wm->entries[slot] = active.entry.capture && persist_exists(wm_key(slot, 0u)) ? active.entry :
+          (WmEntry){ .capture = 1u, .length = WM_MAX_CHUNKS * WM_CHUNK, .flags = WM_FLAG_DELETING };
     }
-    persist_delete(WM_KEY_ACTIVE);
+    (void)wm_save_index();
   }
   s_wm->delete_resume = true; // Cleared when the first interrupted delete ends.
   wm_work_schedule();
@@ -884,6 +934,7 @@ static void wm_connection(void) {
 static void wm_shutdown(void) {
   if (!s_wm) return;
   if (s_wm->rec_slot >= 0) wm_finish_recording("");
+  if (s_wm->index_dirty) (void)wm_save_index();
   if (s_wm->player) wm_play_stop(true, NULL);
   if (s_wm_work_timer) app_timer_cancel(s_wm_work_timer);
   if (s_wm_send_timer) app_timer_cancel(s_wm_send_timer);

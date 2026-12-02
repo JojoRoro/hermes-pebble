@@ -123,6 +123,19 @@ interface CommandDao {
     )
     fun observeRecent(profileId: String, limit: Int): Flow<List<CommandEntity>>
 
+    @Query("""
+        SELECT * FROM commands WHERE visible = 1 AND targetProfileId = :profileId
+          AND watchIdentifier = :watch AND captureId IS NOT NULL
+        ORDER BY createdAt DESC, id DESC LIMIT :limit OFFSET :offset
+    """)
+    suspend fun watchRecent(profileId: String, watch: String, limit: Int, offset: Int): List<CommandEntity>
+
+    @Query("""
+        SELECT COUNT(*) FROM commands WHERE visible = 1 AND targetProfileId = :profileId
+          AND watchIdentifier = :watch AND captureId IS NOT NULL
+    """)
+    suspend fun watchRecentCount(profileId: String, watch: String): Int
+
     @Query(
         """
         SELECT * FROM commands

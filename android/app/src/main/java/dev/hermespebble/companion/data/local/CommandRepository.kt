@@ -31,6 +31,12 @@ class CommandRepository internal constructor(
     fun observeAllRecent(limit: Int = DEFAULT_HISTORY_LIMIT): Flow<List<CommandItem>> =
         commandDao.observeAllRecent(limit.coerceIn(1, MAX_HISTORY_LIMIT)).map { it.map(::mapCommand) }
 
+    suspend fun watchRecent(profileId: String, watch: String, limit: Int, offset: Int): Pair<List<CommandItem>, Int> =
+        database.withTransaction {
+            commandDao.watchRecent(profileId, watch, limit, offset).map(::mapCommand) to
+                commandDao.watchRecentCount(profileId, watch)
+        }
+
     suspend fun resumePaused(commandId: Long, profileId: String): CommandItem? {
         val updated = mutate(commandId) { command ->
             if (command.targetProfileId != profileId || command.state != CommandState.PAUSED) command
